@@ -1,0 +1,117 @@
+{
+  "entities": {
+    "Memory": {
+      "title": "Memory",
+      "description": "User long-term personal memory entry stored by JAVRIES.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "key": { "type": "string", "description": "Short topic label for recall." },
+        "value": { "type": "string", "description": "Remembered fact or preference." },
+        "category": { "type": "string", "description": "Memory category tag." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on last update." }
+      },
+      "required": ["userId", "key", "value", "category", "createdAt", "updatedAt"]
+    },
+    "TaskItem": {
+      "title": "TaskItem",
+      "description": "User task, note, goal, habit, or reminder managed by voice.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "title": { "type": "string", "description": "Task or note text." },
+        "type": { "type": "string", "enum": ["TASK", "NOTE", "GOAL", "HABIT", "REMINDER"], "description": "Item kind." },
+        "completed": { "type": "boolean", "description": "Completion flag." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on last update." }
+      },
+      "required": ["userId", "title", "type", "completed", "createdAt", "updatedAt"]
+    },
+    "ConversationMessage": {
+      "title": "ConversationMessage",
+      "description": "Single spoken message exchanged between user and JAVRIES.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "role": { "type": "string", "enum": ["USER", "JAVRIES"], "description": "Speaker role." },
+        "message": { "type": "string", "description": "Spoken text content." },
+        "language": { "type": "string", "enum": ["EN", "TA"], "description": "Language code." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." }
+      },
+      "required": ["userId", "role", "message", "language", "createdAt"]
+    },
+    "IotNode": {
+      "title": "IotNode",
+      "description": "Smart home relay channel or robotics sensor node linked to the user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "name": { "type": "string", "description": "Display name of relay or sensor." },
+        "type": { "type": "string", "enum": ["LIGHT", "FAN", "PLUG", "RELAY", "SENSOR"], "description": "Hardware node type." },
+        "channel": { "type": "integer", "description": "Relay channel index." },
+        "active": { "type": "boolean", "description": "Whether relay is energized." },
+        "endpointUrl": { "type": "string", "description": "Optional LAN HTTP bridge endpoint." },
+        "reading": { "type": "string", "description": "Latest sensor reading string." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on last update." }
+      },
+      "required": ["userId", "name", "type", "channel", "active", "createdAt", "updatedAt"]
+    },
+    "ActivityLog": {
+      "title": "ActivityLog",
+      "description": "Immutable audit log entry recorded by JAVRIES security subsystem.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "module": { "type": "string", "description": "Subsystem code (CORE, DEVICE, MEMORY, IOT, VISION, SECURITY, AI)." },
+        "action": { "type": "string", "description": "Human-readable event description." },
+        "status": { "type": "string", "enum": ["OK", "OFFLINE", "PENDING", "BLOCKED", "ERROR"], "description": "Event status." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." }
+      },
+      "required": ["userId", "module", "action", "status", "createdAt"]
+    },
+    "ReminderSchedule": {
+      "title": "ReminderSchedule",
+      "description": "Scheduled daily or one-shot voice briefing call alarm for today's tasks.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "label": { "type": "string", "description": "Short briefing call title." },
+        "hour": { "type": "integer", "description": "24-hour clock hour (0-23)." },
+        "minute": { "type": "integer", "description": "Minute of hour (0-59)." },
+        "repeatDaily": { "type": "boolean", "description": "Whether the call repeats every day." },
+        "enabled": { "type": "boolean", "description": "Whether the alarm is active." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on last update." }
+      },
+      "required": ["userId", "label", "hour", "minute", "repeatDaily", "enabled", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/memories/{memoryId}": {
+      "schema": { "$ref": "#/entities/Memory" },
+      "description": "Per-user long-term memory vault synced across devices."
+    },
+    "/users/{userId}/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/TaskItem" },
+      "description": "Per-user voice tasks, notes, goals, habits, and reminders."
+    },
+    "/users/{userId}/conversations/{messageId}": {
+      "schema": { "$ref": "#/entities/ConversationMessage" },
+      "description": "Per-user conversation history with JAVRIES."
+    },
+    "/users/{userId}/iot_nodes/{nodeId}": {
+      "schema": { "$ref": "#/entities/IotNode" },
+      "description": "Per-user 4-channel relay and robotics sensor node states."
+    },
+    "/users/{userId}/activity_logs/{logId}": {
+      "schema": { "$ref": "#/entities/ActivityLog" },
+      "description": "Per-user activity and security timeline entries."
+    },
+    "/users/{userId}/schedules/{scheduleId}": {
+      "schema": { "$ref": "#/entities/ReminderSchedule" },
+      "description": "Per-user scheduled daily task briefing call alarms."
+    }
+  }
+}

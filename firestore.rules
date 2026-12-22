@@ -1,0 +1,188 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Shared Hardened Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidServerTs(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    // --- Entity Validation Blueprints ---
+    function isValidMemory(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.key is string && data.key.size() >= 1 && data.key.size() <= 120 &&
+        data.value is string && data.value.size() >= 1 && data.value.size() <= 2000 &&
+        data.category is string && data.category.size() >= 1 && data.category.size() <= 40 &&
+        isValidServerTs(data.createdAt) &&
+        isValidServerTs(data.updatedAt);
+    }
+
+    function isValidTaskItem(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 500 &&
+        data.type in ['TASK', 'NOTE', 'GOAL', 'HABIT', 'REMINDER'] &&
+        data.completed is bool &&
+        isValidServerTs(data.createdAt) &&
+        isValidServerTs(data.updatedAt);
+    }
+
+    function isValidConversationMessage(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.role in ['USER', 'JAVRIES'] &&
+        data.message is string && data.message.size() >= 1 && data.message.size() <= 4000 &&
+        data.language in ['EN', 'TA'] &&
+        isValidServerTs(data.createdAt);
+    }
+
+    function isValidIotNode(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        data.type in ['LIGHT', 'FAN', 'PLUG', 'RELAY', 'SENSOR'] &&
+        data.channel is int && data.channel >= 0 && data.channel <= 64 &&
+        data.active is bool &&
+        (!('endpointUrl' in data) || (data.endpointUrl is string && data.endpointUrl.size() <= 500)) &&
+        (!('reading' in data) || (data.reading is string && data.reading.size() <= 200)) &&
+        isValidServerTs(data.createdAt) &&
+        isValidServerTs(data.updatedAt);
+    }
+
+    function isValidActivityLog(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.module is string && data.module.size() >= 1 && data.module.size() <= 32 &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 500 &&
+        data.status in ['OK', 'OFFLINE', 'PENDING', 'BLOCKED', 'ERROR'] &&
+        isValidServerTs(data.createdAt);
+    }
+
+    function isValidSchedule(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.label is string && data.label.size() >= 1 && data.label.size() <= 120 &&
+        data.hour is int && data.hour >= 0 && data.hour <= 23 &&
+        data.minute is int && data.minute >= 0 && data.minute <= 59 &&
+        data.repeatDaily is bool &&
+        data.enabled is bool &&
+        isValidServerTs(data.createdAt) &&
+        isValidServerTs(data.updatedAt);
+    }
+
+    // --- User-Scoped Subcollections (Zero Cross-User Isolation) ---
+    match /users/{userId} {
+      match /memories/{memoryId} {
+        allow get: if isOwner(userId) && isValidId(memoryId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+          isValidId(memoryId) &&
+          incoming().keys().hasAll(['userId', 'key', 'value', 'category', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'key', 'value', 'category', 'createdAt', 'updatedAt']) &&
+          isValidMemory(incoming(), userId);
+        allow update: if isOwner(userId) &&
+          isValidId(memoryId) &&
+          isValidMemory(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['key', 'value', 'category', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(memoryId);
+      }
+
+      match /tasks/{taskId} {
+        allow get: if isOwner(userId) && isValidId(taskId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+          isValidId(taskId) &&
+          incoming().keys().hasAll(['userId', 'title', 'type', 'completed', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'title', 'type', 'completed', 'createdAt', 'updatedAt']) &&
+          isValidTaskItem(incoming(), userId);
+        allow update: if isOwner(userId) &&
+          isValidId(taskId) &&
+          isValidTaskItem(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'type', 'completed', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(taskId);
+      }
+
+      match /conversations/{messageId} {
+        allow get: if isOwner(userId) && isValidId(messageId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+          isValidId(messageId) &&
+          incoming().keys().hasAll(['userId', 'role', 'message', 'language', 'createdAt']) &&
+          incoming().keys().hasOnly(['userId', 'role', 'message', 'language', 'createdAt']) &&
+          isValidConversationMessage(incoming(), userId);
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(messageId);
+      }
+
+      match /iot_nodes/{nodeId} {
+        allow get: if isOwner(userId) && isValidId(nodeId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+          isValidId(nodeId) &&
+          incoming().keys().hasAll(['userId', 'name', 'type', 'channel', 'active', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'name', 'type', 'channel', 'active', 'endpointUrl', 'reading', 'createdAt', 'updatedAt']) &&
+          isValidIotNode(incoming(), userId);
+        allow update: if isOwner(userId) &&
+          isValidId(nodeId) &&
+          isValidIotNode(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'active', 'endpointUrl', 'reading', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(nodeId);
+      }
+
+      match /activity_logs/{logId} {
+        allow get: if isOwner(userId) && isValidId(logId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+          isValidId(logId) &&
+          incoming().keys().hasAll(['userId', 'module', 'action', 'status', 'createdAt']) &&
+          incoming().keys().hasOnly(['userId', 'module', 'action', 'status', 'createdAt']) &&
+          isValidActivityLog(incoming(), userId);
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(logId);
+      }
+
+      match /schedules/{scheduleId} {
+        allow get: if isOwner(userId) && isValidId(scheduleId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+          isValidId(scheduleId) &&
+          incoming().keys().hasAll(['userId', 'label', 'hour', 'minute', 'repeatDaily', 'enabled', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'label', 'hour', 'minute', 'repeatDaily', 'enabled', 'createdAt', 'updatedAt']) &&
+          isValidSchedule(incoming(), userId);
+        allow update: if isOwner(userId) &&
+          isValidId(scheduleId) &&
+          isValidSchedule(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['label', 'hour', 'minute', 'repeatDaily', 'enabled', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(scheduleId);
+      }
+    }
+  }
+}

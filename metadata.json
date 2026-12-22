@@ -1,0 +1,6 @@
+{
+  "name": "JAVRIES",
+  "description": "Hands-free, voice-controlled personal AI agent with a glowing green holographic orb, bilingual Tamil and English conversation, real Android device control, offline memory, and the complete A–Z 208-feature command system.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
