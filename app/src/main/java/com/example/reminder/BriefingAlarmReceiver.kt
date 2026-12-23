@@ -1,6 +1,7 @@
 package com.example.reminder
 
 import android.Manifest
+import android.app.NotificationManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -22,9 +23,13 @@ class BriefingAlarmReceiver : BroadcastReceiver() {
         val repeatDaily = intent.getBooleanExtra(ReminderScheduler.EXTRA_REPEAT_DAILY, true)
 
         ReminderScheduler.ensureChannel(context)
-        val contentIntent = ReminderScheduler.buildOpenCallIntent(context, label)
+        val contentIntent = ReminderScheduler.buildOpenCallIntent(context, requestId, label)
 
-        val notification = NotificationCompat.Builder(context, ReminderScheduler.CHANNEL_ID)
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val canFullScreen = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
+            nm.canUseFullScreenIntent()
+
+        val builder = NotificationCompat.Builder(context, ReminderScheduler.CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle("JAVRIES Calling • $label")
             .setContentText("Tap to answer and hear today's tasks and reminders.")
@@ -32,9 +37,13 @@ class BriefingAlarmReceiver : BroadcastReceiver() {
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setAutoCancel(true)
             .setContentIntent(contentIntent)
-            .setFullScreenIntent(contentIntent, true)
             .addAction(0, "ANSWER BRIEFING", contentIntent)
-            .build()
+
+        if (canFullScreen) {
+            builder.setFullScreenIntent(contentIntent, true)
+        }
+
+        val notification = builder.build()
 
         val canNotify = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==

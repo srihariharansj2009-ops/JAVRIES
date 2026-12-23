@@ -36,11 +36,14 @@ class VoiceEngine(
     private var isListening = false
     private var isSpeaking = false
     private var destroyed = false
-    private var activeLanguageCode = "EN" // "EN" or "TA"
+    private var isPaused = false
+    private var consecutiveErrorCount = 0
+    private var activeLanguageCode = "EN" // English-only mode
+    private var lastAppliedVoiceKey = ""
     private var speakWavePhase = 0f
-    // Tuned deep, calm, resonant baritone cadence matching the uploaded JAVRIES voice clips
-    private var speechPitch = 0.68f
-    private var speechRate = 0.88f
+    // Deep, resonant, commanding baritone cadence matching the JAVRIES voice clip
+    private var speechPitch = 0.64f
+    private var speechRate = 0.90f
 
     private val _amplitude = MutableStateFlow(0f)
     val amplitude: StateFlow<Float> = _amplitude.asStateFlow()
@@ -52,7 +55,7 @@ class VoiceEngine(
     val ttsAvailable: StateFlow<Boolean> = _ttsAvailable.asStateFlow()
 
     private val restartRunnable = Runnable {
-        if (!destroyed && continuousMode && !isSpeaking && !isListening) {
+        if (!destroyed && !isPaused && continuousMode && !isSpeaking && !isListening) {
             startListeningInternal()
         }
     }
@@ -118,20 +121,20 @@ class VoiceEngine(
         }
     }
 
-    private fun finishSpeaking() {
+    private fun finishSpeaking(scheduleMicRestart: Boolean = true) {
         isSpeaking = false
         _amplitude.value = 0f
         onSpeakingChanged(false)
         mainHandler.removeCallbacks(speakingWaveRunnable)
-        if (continuousMode && !destroyed) {
+        if (scheduleMicRestart && continuousMode && !isPaused && !destroyed) {
             scheduleRestart(350L)
         }
     }
 
-    fun setLanguage(code: String) {
-        activeLanguageCode = if (code.equals("TA", ignoreCase = true)) "TA" else "EN"
+    fun setLanguage(@Suppress("UNUSED_PARAMETER") code: String) {
+        activeLanguageCode = "EN"
         if (ttsReady) {
-            applyPreferredVoice(activeLanguageCode)
+            applyPreferredVoice("EN")
         }
     }
 
@@ -153,13 +156,13 @@ class VoiceEngine(
 
     fun setVoiceProfile(profile: String) {
         when (profile.uppercase()) {
-            "DEEP", "DOOM" -> setVoiceTuning(0.68f, 0.88f)
+            "DEEP", "DOOM" -> setVoiceTuning(0.64f, 0.90f)
             "FAST" -> setVoiceTuning(0.84f, 1.12f)
             else -> setVoiceTuning(0.90f, 0.98f)
         }
     }
 
-    fun playRawClip(resId: Int, onComplete: () -> Unit = {}) {
+    fun playRawClip(resId: Int, onComplete: (() -> Unit)? = null) {
         if (destroyed) return
         mainHandler.post {
             stopListening()
@@ -167,7 +170,7 @@ class VoiceEngine(
             tts?.stop()
             try {
                 val player = MediaPlayer.create(context.applicationContext, resId) ?: run {
-                    onComplete()
+                    onComplete?.invoke()
                     return@post
                 }
                 mediaPlayer = player
@@ -177,21 +180,22 @@ class VoiceEngine(
                 mainHandler.post(speakingWaveRunnable)
                 player.setOnCompletionListener {
                     stopMediaPlayerInternal()
-                    finishSpeaking()
-                    onComplete()
+                    // Avoid starting the mic right before a chained TTS reply runs
+                    finishSpeaking(scheduleMicRestart = onComplete == null)
+                    onComplete?.invoke()
                 }
                 player.setOnErrorListener { _, _, _ ->
                     stopMediaPlayerInternal()
-                    finishSpeaking()
-                    onComplete()
+                    finishSpeaking(scheduleMicRestart = onComplete == null)
+                    onComplete?.invoke()
                     true
                 }
                 player.start()
             } catch (e: Exception) {
                 Log.e(tag, "Failed to play raw voice clip", e)
                 stopMediaPlayerInternal()
-                finishSpeaking()
-                onComplete()
+                finishSpeaking(scheduleMicRestart = onComplete == null)
+                onComplete?.invoke()
             }
         }
     }
@@ -208,25 +212,27 @@ class VoiceEngine(
         mediaPlayer = null
     }
 
-    private fun applyPreferredVoice(langCode: String) {
+    private fun applyPreferredVoice(@Suppress("UNUSED_PARAMETER") langCode: String) {
         val engine = tts ?: return
-        val locale = if (langCode == "TA") Locale.forLanguageTag("ta-IN") else Locale.forLanguageTag("en-IN")
-        val fallbackLocale = if (langCode == "TA") Locale.forLanguageTag("en-IN") else Locale.US
+        val voiceKey = "EN:$speechPitch:$speechRate"
+        if (voiceKey == lastAppliedVoiceKey) return
 
+        val locale = Locale.US
         val result = engine.setLanguage(locale)
         if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
-            engine.setLanguage(fallbackLocale)
+            engine.setLanguage(Locale.ENGLISH)
         }
 
-        // Prefer a natural male voice for JAVRIES when present on the device.
+        // Prefer a deep commanding male English voice matching the uploaded JAVRIES clip.
         try {
             val voices = engine.voices.orEmpty()
             val match = voices.firstOrNull { v ->
                 val name = v.name.lowercase()
-                v.locale.language == locale.language &&
+                v.locale.language == "en" &&
                     (name.contains("male") || name.contains("iom") || name.contains("enc") ||
-                        name.contains("rishi") || name.contains("daniel") || name.contains("sfg"))
-            } ?: voices.firstOrNull { v -> v.locale.language == locale.language && !v.isNetworkConnectionRequired }
+                        name.contains("rishi") || name.contains("daniel") || name.contains("sfg") ||
+                        name.contains("iol") || name.contains("en-us-x-tpd"))
+            } ?: voices.firstOrNull { v -> v.locale.language == "en" && !v.isNetworkConnectionRequired }
             if (match != null) {
                 engine.voice = match
             }
@@ -236,27 +242,88 @@ class VoiceEngine(
 
         engine.setPitch(speechPitch)
         engine.setSpeechRate(speechRate)
+        lastAppliedVoiceKey = voiceKey
     }
 
-    fun speak(text: String, languageCode: String = activeLanguageCode) {
-        if (destroyed || text.isBlank()) return
+    fun speak(text: String, @Suppress("UNUSED_PARAMETER") languageCode: String = "EN") {
+        if (destroyed) return
+        val cleaned = sanitizeForSpeech(text)
+        if (cleaned.isEmpty()) {
+            if (continuousMode && !isPaused && !isSpeaking && !isListening) {
+                scheduleRestart(350L)
+            }
+            return
+        }
         mainHandler.post {
+            if (destroyed) return@post
             stopListening()
-            val cleanText = text
-                .replace("**", "")
-                .replace("*", "")
-                .replace("`", "")
-                .replace("#", "")
-                .trim()
-            if (!ttsReady) {
-                Log.w(tag, "TTS not ready yet for speech output")
+            stopMediaPlayerInternal()
+            val engine = tts
+            if (engine == null || !ttsReady) {
+                Log.w(tag, "TTS not ready yet; skipping utterance and resuming mic")
+                finishSpeaking(scheduleMicRestart = true)
                 return@post
             }
-            applyPreferredVoice(languageCode)
-            val params = Bundle().apply {
-                putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "javries_${System.currentTimeMillis()}")
+            try {
+                applyPreferredVoice("EN")
+                isSpeaking = true
+                onSpeakingChanged(true)
+                mainHandler.removeCallbacks(speakingWaveRunnable)
+                mainHandler.post(speakingWaveRunnable)
+                val utteranceId = "javries_${System.nanoTime()}"
+                val params = Bundle().apply {
+                    putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+                }
+                val result = engine.speak(cleaned, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+                if (result == TextToSpeech.ERROR) {
+                    Log.w(tag, "TTS speak() returned ERROR; resuming mic")
+                    finishSpeaking(scheduleMicRestart = true)
+                }
+            } catch (e: Exception) {
+                Log.e(tag, "TTS speak() failed", e)
+                finishSpeaking(scheduleMicRestart = true)
             }
-            tts?.speak(cleanText, TextToSpeech.QUEUE_FLUSH, params, "javries_${System.currentTimeMillis()}")
+        }
+    }
+
+    private fun sanitizeForSpeech(raw: String): String {
+        val withoutFences = raw.replace(Regex("```[\\s\\S]*?```"), " Code block is shown on screen. ")
+        val withoutInlineCode = withoutFences.replace(Regex("`([^`]*)`"), "$1")
+        val withoutMarkdown = withoutInlineCode
+            .replace(Regex("[*_#>~]+"), " ")
+            .replace(Regex("\\[([^\\]]+)]\\([^)]+\\)"), "$1")
+            .replace("•", ", ")
+            .replace("—", ", ")
+            .replace("–", ", ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return if (withoutMarkdown.length > 420) {
+            val cut = withoutMarkdown.substring(0, 420)
+            val lastStop = maxOf(cut.lastIndexOf('.'), cut.lastIndexOf('!'), cut.lastIndexOf('?'))
+            if (lastStop > 180) cut.substring(0, lastStop + 1) else "$cut."
+        } else {
+            withoutMarkdown
+        }
+    }
+
+    fun pause() {
+        isPaused = true
+        mainHandler.post {
+            mainHandler.removeCallbacks(restartRunnable)
+            try {
+                speechRecognizer?.cancel()
+            } catch (_: Exception) {
+            }
+            isListening = false
+            _partialText.value = ""
+            onListeningChanged(false)
+        }
+    }
+
+    fun resume(hasMicPermission: Boolean) {
+        isPaused = false
+        if (hasMicPermission && continuousMode && !isSpeaking && !isListening && !destroyed) {
+            scheduleRestart(400L)
         }
     }
 
@@ -303,6 +370,7 @@ class VoiceEngine(
             speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
                 setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(params: Bundle?) {
+                        consecutiveErrorCount = 0
                         isListening = true
                         onListeningChanged(true)
                     }
@@ -325,37 +393,63 @@ class VoiceEngine(
                     }
 
                     override fun onError(error: Int) {
-                        isListening = false
-                        _amplitude.value = 0f
-                        _partialText.value = ""
-                        onListeningChanged(false)
-                        val delayMs = when (error) {
-                            SpeechRecognizer.ERROR_NO_MATCH,
-                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 450L
-                            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 1100L
-                            SpeechRecognizer.ERROR_AUDIO -> 1500L
-                            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                        mainHandler.post {
+                            isListening = false
+                            _amplitude.value = 0f
+                            _partialText.value = ""
+                            onListeningChanged(false)
+                            if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
                                 onError("Microphone permission is required for hands-free voice control.")
-                                return
+                                return@post
                             }
-                            else -> 1200L
-                        }
-                        if (continuousMode && !isSpeaking && !destroyed) {
-                            scheduleRestart(delayMs)
+                            if (error == SpeechRecognizer.ERROR_NO_MATCH ||
+                                error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                            ) {
+                                consecutiveErrorCount = 0
+                                if (continuousMode && !isPaused && !isSpeaking && !destroyed) {
+                                    scheduleRestart(300L)
+                                }
+                                return@post
+                            }
+                            consecutiveErrorCount++
+                            // Recreate recognizer cleanly if Android leaves it wedged in BUSY/CLIENT state.
+                            if (consecutiveErrorCount >= 3 || error == SpeechRecognizer.ERROR_CLIENT) {
+                                try {
+                                    speechRecognizer?.destroy()
+                                } catch (_: Exception) {
+                                }
+                                speechRecognizer = null
+                                consecutiveErrorCount = 0
+                            }
+                            val delayMs = when (error) {
+                                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 900L
+                                SpeechRecognizer.ERROR_AUDIO -> 1_200L
+                                SpeechRecognizer.ERROR_NETWORK,
+                                SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> 1_500L
+                                else -> 800L
+                            }
+                            if (continuousMode && !isPaused && !isSpeaking && !destroyed) {
+                                scheduleRestart(delayMs)
+                            }
                         }
                     }
 
                     override fun onResults(results: Bundle?) {
-                        isListening = false
-                        _amplitude.value = 0f
-                        _partialText.value = ""
-                        onListeningChanged(false)
-                        val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        val spoken = matches?.firstOrNull()?.trim().orEmpty()
-                        if (spoken.isNotEmpty()) {
-                            onTranscript(spoken)
-                        } else if (continuousMode && !isSpeaking && !destroyed) {
-                            scheduleRestart(450L)
+                        mainHandler.post {
+                            consecutiveErrorCount = 0
+                            isListening = false
+                            _amplitude.value = 0f
+                            _partialText.value = ""
+                            onListeningChanged(false)
+                            val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            val spoken = matches?.firstOrNull()?.trim().orEmpty()
+                            if (spoken.isNotEmpty()) {
+                                onTranscript(spoken)
+                            }
+                            // Always keep zero-touch hands-free loop alive after processing every utterance.
+                            if (continuousMode && !isPaused && !isSpeaking && !destroyed) {
+                                scheduleRestart(650L)
+                            }
                         }
                     }
 
@@ -375,14 +469,15 @@ class VoiceEngine(
     }
 
     private fun startListeningInternal() {
-        if (destroyed || isSpeaking) return
+        if (destroyed || isPaused || isSpeaking) return
         val recognizer = ensureRecognizer() ?: return
         try {
-            val localeTag = if (activeLanguageCode == "TA") "ta-IN" else "en-IN"
+            val localeTag = "en-US"
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag)
+                putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, true)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
                 putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)

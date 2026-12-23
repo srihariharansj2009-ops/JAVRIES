@@ -17,12 +17,21 @@ import com.example.data.local.JavriesRepository
 import com.example.data.local.MemoryEntry
 import com.example.data.local.ReminderScheduleEntry
 import com.example.data.local.TaskEntry
+import com.example.agent.AgentPlan
+import com.example.agent.PredictiveEngine
+import com.example.agent.ScienceEngine
+import com.example.agent.UltronAgentCore
+import com.example.agent.UltronWatchdog
+import com.example.control.JavriesAccessibilityService
 import com.example.device.DeviceController
+import com.example.device.RelayOutcome
 import com.example.reminder.ReminderScheduler
 import com.example.voice.VoiceEngine
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -43,16 +52,29 @@ class JavriesViewModel(
     private val repository = JavriesRepository(JavriesDatabase.getInstance(context).javriesDao())
     private val deviceController = DeviceController(context)
     private val aiService = JavriesAiService()
+    private val ultronCore = UltronAgentCore()
+    private val watchdog = UltronWatchdog()
 
-    private val _uiState = MutableStateFlow(JavriesUiState(userEmail = userEmail))
+    private val isCloudSignedIn: Boolean
+        get() = currentUserId.isNotBlank()
+
+    private val _uiState = MutableStateFlow(
+        JavriesUiState(
+            userEmail = userEmail,
+            cloudSyncLabel = if (currentUserId.isNotBlank()) "CLOUD SYNC" else "LOCAL VAULT",
+        )
+    )
     val uiState: StateFlow<JavriesUiState> = _uiState.asStateFlow()
 
     private var hasGreeted = false
-    private val memoryCloudIds = mutableMapOf<Long, String>()
-    private val taskCloudIds = mutableMapOf<Long, String>()
-    private val scheduleCloudIds = mutableMapOf<Long, String>()
+    private val memoryCloudIds = ConcurrentHashMap<Long, String>()
+    private val taskCloudIds = ConcurrentHashMap<Long, String>()
+    private val scheduleCloudIds = ConcurrentHashMap<Long, String>()
     private var lastSensorEnvReading: String = ""
     private var lastSensorDoorReading: String = ""
+
+    private fun stableSyntheticId(cloudId: String): Long =
+        (cloudId.hashCode().toLong() and 0x7FFFFFFFL).coerceAtLeast(1L)
 
     private val voiceEngine = VoiceEngine(
         context = context,
@@ -93,8 +115,10 @@ class JavriesViewModel(
         viewModelScope.launch {
             repository.seedIotNodesIfEmpty()
             repository.log("CORE", "JAVRIES voice agent booted", "OK")
-            cloudRepository.seedDefaultIotNodesIfMissing()
-            cloudRepository.logActivity("CORE", "JAVRIES session started", "OK")
+            if (isCloudSignedIn) {
+                cloudRepository.seedDefaultIotNodesIfMissing()
+                cloudRepository.logActivity("CORE", "JAVRIES session started", "OK")
+            }
         }
 
         // Collect local Room streams as instant offline baseline.
@@ -157,7 +181,9 @@ class JavriesViewModel(
         }
 
         // Observe authenticated user's Firestore cloud collections with two-tier CancellationException unwrapping.
-        observeCloudStreams()
+        if (isCloudSignedIn) {
+            observeCloudStreams()
+        }
 
         viewModelScope.launch {
             voiceEngine.amplitude.collect { amp ->
@@ -173,10 +199,25 @@ class JavriesViewModel(
         viewModelScope.launch {
             while (true) {
                 val snap = deviceController.refreshTelemetry()
+                val alerts = watchdog.evaluate(snap)
                 _uiState.update { state ->
                     val offline = state.offlineMode || !snap.isConnected
                     val orb = if (offline && state.orbState == OrbState.IDLE) OrbState.OFFLINE else state.orbState
-                    state.copy(telemetry = snap, orbState = orb)
+                    val banner = alerts.firstOrNull()?.message ?: state.statusBanner
+                    state.copy(telemetry = snap, orbState = orb, statusBanner = banner)
+                }
+                for (alert in alerts) {
+                    repository.log("WATCHDOG", alert.message, alert.severity)
+                    if (isCloudSignedIn) {
+                        cloudRepository.logActivity("WATCHDOG", alert.message, alert.severity)
+                    }
+                    if (hasGreeted && _uiState.value.voiceRepliesEnabled &&
+                        _uiState.value.orbState != OrbState.SPEAKING &&
+                        (alert.code == "BATTERY_LOW" || alert.code == "THERMAL_HIGH" ||
+                            alert.code == "NET_OFFLINE" || alert.code == "NET_ONLINE")
+                    ) {
+                        voiceEngine.speak(alert.message, "EN")
+                    }
                 }
                 delay(4_000L)
             }
@@ -188,9 +229,11 @@ class JavriesViewModel(
                 hasGreeted = true
                 val greeting = buildBootGreeting()
                 _uiState.update { it.copy(lastJavriesReply = greeting) }
-                // Play the user's real deep voice intro ("Hi, I am Javries.") first
+                // Play the Doom intro clip, then speak the full live English briefing aloud
                 voiceEngine.playRawClip(R.raw.javries_intro) {
-                    voiceEngine.speak(greeting, _uiState.value.language)
+                    if (_uiState.value.voiceRepliesEnabled) {
+                        voiceEngine.speak(greeting, "EN")
+                    }
                 }
             }
         }
@@ -201,10 +244,10 @@ class JavriesViewModel(
             cloudRepository.observeMemories(currentUserId)
                 .catch { error -> handleStreamError("memories", error) }
                 .collect { items ->
-                    memoryCloudIds.clear()
-                    val mapped = items.mapIndexed { idx, item ->
-                        val syntheticId = idx.toLong() + 1L
-                        memoryCloudIds[syntheticId] = item.id
+                    val freshMap = HashMap<Long, String>(items.size)
+                    val mapped = items.map { item ->
+                        val syntheticId = stableSyntheticId(item.id)
+                        freshMap[syntheticId] = item.id
                         MemoryEntry(
                             id = syntheticId,
                             key = item.key,
@@ -213,6 +256,8 @@ class JavriesViewModel(
                             timestamp = item.updatedAt?.toDate()?.time ?: System.currentTimeMillis(),
                         )
                     }
+                    memoryCloudIds.clear()
+                    memoryCloudIds.putAll(freshMap)
                     _uiState.update { it.copy(memories = mapped, cloudSyncLabel = "CLOUD SYNC") }
                 }
         }
@@ -221,10 +266,10 @@ class JavriesViewModel(
             cloudRepository.observeTasks(currentUserId)
                 .catch { error -> handleStreamError("tasks", error) }
                 .collect { items ->
-                    taskCloudIds.clear()
-                    val mapped = items.mapIndexed { idx, item ->
-                        val syntheticId = idx.toLong() + 1L
-                        taskCloudIds[syntheticId] = item.id
+                    val freshMap = HashMap<Long, String>(items.size)
+                    val mapped = items.map { item ->
+                        val syntheticId = stableSyntheticId(item.id)
+                        freshMap[syntheticId] = item.id
                         TaskEntry(
                             id = syntheticId,
                             title = item.title,
@@ -233,6 +278,8 @@ class JavriesViewModel(
                             timestamp = item.updatedAt?.toDate()?.time ?: System.currentTimeMillis(),
                         )
                     }
+                    taskCloudIds.clear()
+                    taskCloudIds.putAll(freshMap)
                     _uiState.update { it.copy(tasks = mapped, cloudSyncLabel = "CLOUD SYNC") }
                 }
         }
@@ -297,10 +344,10 @@ class JavriesViewModel(
             cloudRepository.observeSchedules(currentUserId)
                 .catch { error -> handleStreamError("schedules", error) }
                 .collect { items ->
-                    scheduleCloudIds.clear()
-                    val mapped = items.mapIndexed { idx, item ->
-                        val syntheticId = idx.toLong() + 1L
-                        scheduleCloudIds[syntheticId] = item.id
+                    val freshMap = HashMap<Long, String>(items.size)
+                    val mapped = items.map { item ->
+                        val syntheticId = stableSyntheticId(item.id)
+                        freshMap[syntheticId] = item.id
                         val entry = ReminderScheduleEntry(
                             id = syntheticId,
                             label = item.label,
@@ -310,7 +357,7 @@ class JavriesViewModel(
                             enabled = item.enabled,
                             timestamp = item.updatedAt?.toDate()?.time ?: System.currentTimeMillis(),
                         )
-                        val reqId = item.id.hashCode()
+                        val reqId = syntheticId.toInt()
                         if (item.enabled) {
                             ReminderScheduler.scheduleBriefing(
                                 context = context,
@@ -325,6 +372,8 @@ class JavriesViewModel(
                         }
                         entry
                     }
+                    scheduleCloudIds.clear()
+                    scheduleCloudIds.putAll(freshMap)
                     _uiState.update { it.copy(schedules = mapped, cloudSyncLabel = "CLOUD SYNC") }
                 }
         }
@@ -345,6 +394,16 @@ class JavriesViewModel(
         }
     }
 
+    private fun ensureHiBoss(reply: String): String {
+        val trimmed = reply.trim()
+        if (trimmed.isEmpty()) return "HI BOSS — Ready for your next command."
+        return if (trimmed.startsWith("HI BOSS", ignoreCase = true)) {
+            "HI BOSS" + trimmed.substring(7)
+        } else {
+            "HI BOSS — $trimmed"
+        }
+    }
+
     private fun buildBootGreeting(): String {
         val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
         val salutation = when {
@@ -353,7 +412,7 @@ class JavriesViewModel(
             else -> "Good evening"
         }
         val telemetry = deviceController.refreshTelemetry()
-        return "$salutation. Systems online and synced to your secure cloud. Power core at ${telemetry.batteryPercent} percent. Awaiting your command, sir."
+        return ensureHiBoss("$salutation. Systems online and ready in English. Battery at ${telemetry.batteryPercent} percent.")
     }
 
     fun onMicPermissionResult(granted: Boolean) {
@@ -406,6 +465,71 @@ class JavriesViewModel(
         _uiState.update { it.copy(chatInputText = text) }
     }
 
+    fun setChatMode(mode: String) {
+        val normalized = if (mode.equals("CODE", ignoreCase = true)) "CODE" else "CHAT"
+        _uiState.update { it.copy(chatMode = normalized) }
+    }
+
+    fun toggleLanguage() {
+        // English-only mode enforced
+        _uiState.update { it.copy(language = "EN") }
+        voiceEngine.setLanguage("EN")
+    }
+
+    fun toggleVoiceReplies() {
+        val next = !_uiState.value.voiceRepliesEnabled
+        _uiState.update { it.copy(voiceRepliesEnabled = next) }
+        if (!next) {
+            voiceEngine.stopSpeaking()
+        }
+    }
+
+    fun speakMessage(text: String) {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) return
+        voiceEngine.speak(cleaned, "EN")
+    }
+
+    fun clearChat() {
+        voiceEngine.stopSpeaking()
+        _uiState.update {
+            it.copy(
+                streamingReply = "",
+                visionPreviewBitmap = null,
+                visionSummary = "",
+                visionBusy = false,
+                errorDetail = "",
+                statusBanner = "",
+                lastJavriesReply = "HI BOSS — New chat ready. Ask me anything.",
+            )
+        }
+        viewModelScope.launch {
+            repository.clearConversations()
+            recordLog("CHAT", "Started new chat session", "OK")
+        }
+    }
+
+    fun regenerateLastResponse() {
+        val lastUserMsg = _uiState.value.conversations
+            .firstOrNull { it.role.equals("USER", ignoreCase = true) }
+            ?.message
+            ?.trim()
+            .orEmpty()
+        if (lastUserMsg.isNotEmpty()) {
+            handleVoiceTranscript(lastUserMsg)
+        }
+    }
+
+    fun stopSpeaking() {
+        voiceEngine.stopSpeaking()
+        _uiState.update {
+            it.copy(
+                orbState = if (it.offlineMode || !it.telemetry.isConnected) OrbState.OFFLINE else OrbState.IDLE,
+                streamingReply = "",
+            )
+        }
+    }
+
     fun submitChatMessage(rawText: String = _uiState.value.chatInputText) {
         val cleaned = rawText.trim()
         if (cleaned.isEmpty()) return
@@ -450,7 +574,9 @@ class JavriesViewModel(
                 val nodeId = "relay_$ch"
                 val endpoint = deviceController.relayUrlForChannel(normalized, ch)
                 repository.setIotEndpoint(nodeId, endpoint)
-                cloudRepository.updateIotNodeEndpointAndReading(nodeId, endpointUrl = endpoint)
+                if (isCloudSignedIn) {
+                    cloudRepository.updateIotNodeEndpointAndReading(nodeId, endpointUrl = endpoint)
+                }
             }
             if (normalized.isNotBlank()) {
                 probeHubInternal(normalized, announce = true)
@@ -483,12 +609,16 @@ class JavriesViewModel(
         if (!result.tempReading.isNullOrBlank() && result.tempReading != lastSensorEnvReading) {
             lastSensorEnvReading = result.tempReading
             repository.setIotReading("sensor_env", result.tempReading)
-            cloudRepository.updateIotNodeEndpointAndReading("sensor_env", reading = result.tempReading)
+            if (isCloudSignedIn) {
+                cloudRepository.updateIotNodeEndpointAndReading("sensor_env", reading = result.tempReading)
+            }
         }
         if (!result.doorReading.isNullOrBlank() && result.doorReading != lastSensorDoorReading) {
             lastSensorDoorReading = result.doorReading
             repository.setIotReading("sensor_door", result.doorReading)
-            cloudRepository.updateIotNodeEndpointAndReading("sensor_door", reading = result.doorReading)
+            if (isCloudSignedIn) {
+                cloudRepository.updateIotNodeEndpointAndReading("sensor_door", reading = result.doorReading)
+            }
         }
         if (announce) {
             recordLog("IOT", result.detail, if (result.status == "CONNECTED") "OK" else "OFFLINE")
@@ -505,13 +635,37 @@ class JavriesViewModel(
     fun toggleAllRelays(turnOn: Boolean) {
         viewModelScope.launch {
             val relays = _uiState.value.iotNodes.filter { it.channel in 1..4 }
-            relays.forEach { node ->
-                repository.setIotState(node.nodeId, turnOn)
-                cloudRepository.updateIotNodeActive(node.nodeId, turnOn)
-                deviceController.triggerIotRelay(node.endpointUrl, turnOn)
+            var confirmed = 0
+            var localOnly = 0
+            var failed = 0
+            for (node in relays) {
+                val res = deviceController.triggerIotRelay(node.endpointUrl, turnOn)
+                when (res.outcome) {
+                    RelayOutcome.HARDWARE_CONFIRMED -> {
+                        confirmed++
+                        repository.setIotState(node.nodeId, turnOn)
+                        if (isCloudSignedIn) {
+                            cloudRepository.updateIotNodeActive(node.nodeId, turnOn)
+                        }
+                    }
+                    RelayOutcome.LOCAL_ONLY_NO_HUB -> {
+                        localOnly++
+                        repository.setIotState(node.nodeId, turnOn)
+                        if (isCloudSignedIn) {
+                            cloudRepository.updateIotNodeActive(node.nodeId, turnOn)
+                        }
+                    }
+                    RelayOutcome.FAILED -> failed++
+                }
             }
-            recordLog("IOT", "ALL RELAYS -> ${if (turnOn) "ON" else "OFF"}", "OK")
-            speakAndDisplay("All smart home relays switched ${if (turnOn) "on" else "off"}.")
+            val verb = if (turnOn) "ON" else "OFF"
+            val summary = when {
+                failed > 0 -> "$confirmed confirmed $verb, $failed failed to respond. Failed relays were NOT changed."
+                localOnly > 0 -> "No hub IP configured. $localOnly relay previews toggled $verb locally (hardware not switched)."
+                else -> "All $confirmed smart home relays confirmed $verb by hardware."
+            }
+            recordLog("IOT", "ALL RELAYS -> $verb ($confirmed ok, $localOnly local, $failed failed)", if (failed > 0) "ERROR" else "OK")
+            speakAndDisplay(summary)
         }
     }
 
@@ -520,17 +674,25 @@ class JavriesViewModel(
         val h = hour.coerceIn(0, 23)
         val m = minute.coerceIn(0, 59)
         viewModelScope.launch {
+            // Persist locally so BootRescheduleReceiver can restore after reboot even offline.
             val localId = repository.addSchedule(cleanLabel, h, m, repeatDaily)
-            cloudRepository.addSchedule(cleanLabel, h, m, repeatDaily)
-            ReminderScheduler.scheduleBriefing(
-                context = context,
-                requestId = localId.toInt(),
-                label = cleanLabel,
-                hour = h,
-                minute = m,
-                repeatDaily = repeatDaily,
-            )
-            val timeStr = String.format("%02d:%02d", h, m)
+            val shouldScheduleLocally = if (isCloudSignedIn) {
+                cloudRepository.addSchedule(cleanLabel, h, m, repeatDaily).isFailure
+            } else {
+                true
+            }
+            if (shouldScheduleLocally) {
+                // Only schedule using localId if cloud listener will not emit & schedule this item.
+                ReminderScheduler.scheduleBriefing(
+                    context = context,
+                    requestId = localId.toInt(),
+                    label = cleanLabel,
+                    hour = h,
+                    minute = m,
+                    repeatDaily = repeatDaily,
+                )
+            }
+            val timeStr = String.format(Locale.US, "%02d:%02d", h, m)
             recordLog("TASK", "Scheduled call briefing '$cleanLabel' at $timeStr", "OK")
             speakAndDisplay("Briefing call '$cleanLabel' scheduled for $timeStr.")
         }
@@ -540,13 +702,13 @@ class JavriesViewModel(
         viewModelScope.launch {
             val cloudId = scheduleCloudIds[id]
             val item = _uiState.value.schedules.firstOrNull { it.id == id }
-            if (!cloudId.isNullOrBlank()) {
+            if (isCloudSignedIn && !cloudId.isNullOrBlank()) {
                 cloudRepository.updateScheduleEnabled(cloudId, enabled)
             } else {
                 repository.toggleSchedule(id, enabled)
             }
             if (item != null) {
-                val reqId = (cloudId ?: id.toString()).hashCode()
+                val reqId = id.toInt()
                 if (enabled) {
                     ReminderScheduler.scheduleBriefing(
                         context = context,
@@ -566,9 +728,8 @@ class JavriesViewModel(
     fun deleteSchedule(id: Long) {
         viewModelScope.launch {
             val cloudId = scheduleCloudIds[id]
-            val reqId = (cloudId ?: id.toString()).hashCode()
-            ReminderScheduler.cancelBriefing(context, reqId)
-            if (!cloudId.isNullOrBlank()) {
+            ReminderScheduler.cancelBriefing(context, id.toInt())
+            if (isCloudSignedIn && !cloudId.isNullOrBlank()) {
                 cloudRepository.deleteSchedule(cloudId)
             } else {
                 repository.deleteSchedule(id)
@@ -592,10 +753,14 @@ class JavriesViewModel(
         _uiState.update { it.copy(lastJavriesReply = briefingText) }
         viewModelScope.launch {
             repository.recordMessage("JAVRIES", briefingText, _uiState.value.language)
-            cloudRepository.recordMessage("JAVRIES", briefingText, _uiState.value.language)
+            if (isCloudSignedIn) {
+                cloudRepository.recordMessage("JAVRIES", briefingText, _uiState.value.language)
+            }
         }
         voiceEngine.playRawClip(R.raw.javries_intro) {
-            voiceEngine.speak(briefingText, _uiState.value.language)
+            if (_uiState.value.voiceRepliesEnabled) {
+                voiceEngine.speak(briefingText, "EN")
+            }
         }
     }
 
@@ -671,7 +836,7 @@ class JavriesViewModel(
     fun toggleTaskById(id: Long, done: Boolean) {
         viewModelScope.launch {
             val cloudId = taskCloudIds[id]
-            if (!cloudId.isNullOrBlank()) {
+            if (isCloudSignedIn && !cloudId.isNullOrBlank()) {
                 cloudRepository.updateTaskCompleted(cloudId, done)
             } else {
                 repository.toggleTask(id, done)
@@ -682,7 +847,7 @@ class JavriesViewModel(
     fun deleteMemoryById(id: Long) {
         viewModelScope.launch {
             val cloudId = memoryCloudIds[id]
-            if (!cloudId.isNullOrBlank()) {
+            if (isCloudSignedIn && !cloudId.isNullOrBlank()) {
                 cloudRepository.deleteMemory(cloudId)
             } else {
                 repository.deleteMemoryById(id)
@@ -694,12 +859,29 @@ class JavriesViewModel(
     fun toggleIotNode(nodeId: String, turnOn: Boolean) {
         viewModelScope.launch {
             val node = _uiState.value.iotNodes.firstOrNull { it.nodeId == nodeId } ?: return@launch
-            repository.setIotState(nodeId, turnOn)
-            cloudRepository.updateIotNodeActive(nodeId, turnOn)
             val result = deviceController.triggerIotRelay(node.endpointUrl, turnOn)
-            val note = result.getOrElse { it.localizedMessage ?: "Hardware unreachable." }
-            recordLog("IOT", "${node.name} -> ${if (turnOn) "ON" else "OFF"}", if (result.isSuccess) "OK" else "ERROR")
-            speakAndDisplay("${node.name} switched ${if (turnOn) "on" else "off"}. $note")
+            when (result.outcome) {
+                RelayOutcome.HARDWARE_CONFIRMED -> {
+                    repository.setIotState(nodeId, turnOn)
+                    if (isCloudSignedIn) {
+                        cloudRepository.updateIotNodeActive(nodeId, turnOn)
+                    }
+                    recordLog("IOT", "${node.name} -> ${if (turnOn) "ON" else "OFF"} (confirmed)", "OK")
+                    speakAndDisplay("${node.name} confirmed ${if (turnOn) "on" else "off"} by hardware.")
+                }
+                RelayOutcome.LOCAL_ONLY_NO_HUB -> {
+                    repository.setIotState(nodeId, turnOn)
+                    if (isCloudSignedIn) {
+                        cloudRepository.updateIotNodeActive(nodeId, turnOn)
+                    }
+                    recordLog("IOT", "${node.name} local preview -> ${if (turnOn) "ON" else "OFF"} (no hub)", "OFFLINE")
+                    speakAndDisplay("${node.name} toggled ${if (turnOn) "on" else "off"} locally. Connect a hub IP to control physical hardware.")
+                }
+                RelayOutcome.FAILED -> {
+                    recordLog("IOT", "${node.name} FAILED -> ${result.message}", "ERROR")
+                    speakAndDisplay(result.message)
+                }
+            }
         }
     }
 
@@ -723,15 +905,14 @@ class JavriesViewModel(
             val lower = cleaned.lowercase()
             when {
                 lower.contains("yes") || lower.contains("confirm") || lower.contains("proceed") ||
-                    lower.contains("okay") || lower.contains("ok") || lower.contains("ஆம்") || lower.contains("சரி") -> {
+                    lower.contains("okay") || lower.contains("ok") -> {
                     _uiState.update { it.copy(pendingConfirmation = null) }
                     viewModelScope.launch {
                         executeAction(pending.action, pending.target, pending.extra, 0)
                     }
                     return
                 }
-                lower.contains("no") || lower.contains("cancel") || lower.contains("stop") ||
-                    lower.contains("வேண்டாம்") || lower.contains("இல்லை") -> {
+                lower.contains("no") || lower.contains("cancel") || lower.contains("stop") -> {
                     _uiState.update { it.copy(pendingConfirmation = null) }
                     speakAndDisplay("Cancelled.")
                     return
@@ -741,10 +922,20 @@ class JavriesViewModel(
 
         viewModelScope.launch {
             repository.recordMessage("USER", cleaned, _uiState.value.language)
-            cloudRepository.recordMessage("USER", cleaned, _uiState.value.language)
+            if (isCloudSignedIn) {
+                cloudRepository.recordMessage("USER", cleaned, _uiState.value.language)
+            }
 
             val localHandled = tryLocalCommand(cleaned)
             if (localHandled) return@launch
+
+            // 1. Named offline-capable Ultron / Iron Man protocols (work with zero internet!)
+            val protocol = ultronCore.detectProtocol(cleaned)
+            if (protocol != null) {
+                val plan = ultronCore.buildProtocolPlan(protocol)
+                runAgentPlan(plan)
+                return@launch
+            }
 
             val telemetry = deviceController.refreshTelemetry()
             if (_uiState.value.offlineMode || !telemetry.isConnected) {
@@ -779,35 +970,113 @@ class JavriesViewModel(
                 $recentChat
             """.trimIndent()
 
+            // 2. Multi-step chained autonomous goals (planned online via Gemini)
+            if (ultronCore.looksMultiStep(cleaned) && !_uiState.value.offlineMode && telemetry.isConnected) {
+                _uiState.update {
+                    it.copy(
+                        activeLens = VoiceLens.CHAT,
+                        streamingReply = "HI BOSS — Planning autonomous execution...",
+                        orbState = OrbState.THINKING,
+                    )
+                }
+                val planResult = ultronCore.planMultiStepGoal(cleaned, contextSummary)
+                planResult.onSuccess { plan ->
+                    runAgentPlan(plan)
+                    return@launch
+                }.onFailure {
+                    _uiState.update { it.copy(streamingReply = "") }
+                }
+            }
+
+            // 3. Unified ChatGPT-style live streaming response (English only, always starts with HI BOSS)
+            val isDeviceControlIntent = listOf(
+                "turn on", "turn off", "switch on", "switch off", "open ", "launch ", "dial ", "call ",
+                "text ", "send sms", "email ", "alarm", "timer", "remind", "schedule", "brightness",
+                "volume", "remember", "forget", "task", "note", "goal", "habit", "navigate", "maps",
+                "relay", "smart home", "light", "fan", "plug", "lock",
+            ).any { cleaned.lowercase().contains(it) }
+
+            if (!isDeviceControlIntent) {
+                // Zero-touch: automatically open the chat view so the live reply is visible hands-free.
+                _uiState.update {
+                    it.copy(
+                        activeLens = VoiceLens.CHAT,
+                        streamingReply = "",
+                        orbState = OrbState.THINKING,
+                    )
+                }
+                val streamResult = aiService.streamCodeAnswer(
+                    prompt = cleaned,
+                    preferredLanguage = "EN",
+                    contextSummary = contextSummary,
+                    onChunk = { partial ->
+                        _uiState.update { it.copy(streamingReply = ensureHiBoss(partial)) }
+                    },
+                )
+                streamResult.onSuccess { rawReply ->
+                    val finalReply = ensureHiBoss(rawReply)
+                    _uiState.update {
+                        it.copy(
+                            streamingReply = "",
+                            lastJavriesReply = finalReply,
+                            orbState = if (it.offlineMode || !it.telemetry.isConnected) OrbState.OFFLINE else OrbState.IDLE,
+                        )
+                    }
+                    repository.recordMessage("JAVRIES", finalReply, "EN")
+                    if (isCloudSignedIn) {
+                        cloudRepository.recordMessage("JAVRIES", finalReply, "EN")
+                    }
+                    if (_uiState.value.voiceRepliesEnabled) {
+                        voiceEngine.speak(finalReply, "EN")
+                    }
+                }.onFailure { err ->
+                    val message = ensureHiBoss(err.localizedMessage ?: "Unable to reach AI core.")
+                    _uiState.update {
+                        it.copy(
+                            streamingReply = "",
+                            orbState = OrbState.ERROR,
+                            errorDetail = message,
+                            statusBanner = message,
+                            lastJavriesReply = message,
+                        )
+                    }
+                    recordLog("AI", "Inference error: $message", "ERROR")
+                    if (_uiState.value.voiceRepliesEnabled) {
+                        voiceEngine.speak(message, "EN")
+                    }
+                }
+                return@launch
+            }
+
             val decisionResult = aiService.processCommand(
                 utterance = cleaned,
-                preferredLanguage = _uiState.value.language,
+                preferredLanguage = "EN",
                 contextSummary = contextSummary,
             )
 
             decisionResult.onSuccess { decision ->
                 handleAiDecision(decision)
             }.onFailure { err ->
-                val message = err.localizedMessage ?: "Unable to reach AI core."
+                val message = ensureHiBoss(err.localizedMessage ?: "Unable to reach AI core.")
                 _uiState.update {
                     it.copy(
                         orbState = OrbState.ERROR,
                         errorDetail = message,
                         statusBanner = message,
-                        lastJavriesReply = "AI core error: $message",
+                        lastJavriesReply = message,
                     )
                 }
                 recordLog("AI", "Inference error: $message", "ERROR")
-                voiceEngine.speak("Connection issue with the AI brain. $message", _uiState.value.language)
+                if (_uiState.value.voiceRepliesEnabled) {
+                    voiceEngine.speak(message, "EN")
+                }
             }
         }
     }
 
     private suspend fun handleAiDecision(decision: JavriesAiDecision) {
-        if (decision.language == "TA" || decision.language == "EN") {
-            _uiState.update { it.copy(language = decision.language) }
-            voiceEngine.setLanguage(decision.language)
-        }
+        _uiState.update { it.copy(language = "EN") }
+        voiceEngine.setLanguage("EN")
 
         if (decision.needsConfirmation && decision.action != "NONE") {
             val prompt = "Confirm: ${decision.action.replace("_", " ").lowercase()} ${decision.target}. Say yes or cancel."
@@ -822,11 +1091,11 @@ class JavriesViewModel(
                     orbState = OrbState.ALERT,
                 )
             }
-            speakAndDisplay(prompt, decision.language)
+            speakAndDisplay(prompt, "EN")
             return
         }
 
-        speakAndDisplay(decision.reply, decision.language)
+        speakAndDisplay(decision.reply, "EN")
         if (decision.action != "NONE") {
             executeAction(decision.action, decision.target, decision.extra, decision.numberValue)
         }
@@ -834,46 +1103,63 @@ class JavriesViewModel(
 
     private suspend fun tryLocalCommand(raw: String): Boolean {
         val text = raw.lowercase()
+            .replace("open ultron", "")
+            .replace("hey ultron", "")
+            .replace("ultron", "")
             .replace("hey javries", "")
             .replace("javries", "")
             .replace("jarvis", "")
-            .replace("ஜார்விஸ்", "")
             .trim()
 
         if (text.isEmpty()) {
-            speakAndDisplay(if (_uiState.value.language == "TA") "சொல்லுங்கள், நான் கேட்கிறேன்." else "Yes, I am listening.")
+            val wakeLine = "HI BOSS — Listening. How can I assist?"
+            _uiState.update { it.copy(lastJavriesReply = wakeLine) }
+            voiceEngine.playRawClip(R.raw.javries_intro) {
+                if (_uiState.value.voiceRepliesEnabled) {
+                    voiceEngine.speak("Listening, Boss. What do you need?", "EN")
+                }
+            }
+            return true
+        }
+
+        if (text == "new chat" || text == "clear chat" || text == "reset chat") {
+            clearChat()
+            _uiState.update { it.copy(activeLens = VoiceLens.CHAT) }
+            return true
+        }
+
+        if (text == "close chat" || text == "back to orb" || text == "show orb" || text == "orb mode") {
+            dismissLens()
+            return true
+        }
+
+        if (text == "open chat" || text == "show chat" || text == "open terminal" || text == "chatbot") {
+            _uiState.update { it.copy(activeLens = VoiceLens.CHAT) }
             return true
         }
 
         if (text == "sign out" || text == "log out" || text == "logout") {
+            if (!isCloudSignedIn) {
+                speakAndDisplay("Sign-in is currently disabled. Running in local vault mode.")
+                return true
+            }
             speakAndDisplay("Signing out securely.")
             delay(800L)
             _uiState.update { it.copy(signOutTick = it.signOutTick + 1) }
             return true
         }
 
-        // Play uploaded voice intros on demand
         if (text.contains("full intro") || text.contains("doom intro") ||
-            text.contains("doom voice intro") || text.contains("manifesto")
-        ) {
-            _uiState.update {
-                it.copy(
-                    lastJavriesReply = "Playing full JAVRIES commanding voice introduction. Systems online, awaiting your command, sir."
-                )
-            }
-            voiceEngine.playRawClip(R.raw.javries_voice_manifesto)
-            return true
-        }
-        if (text.contains("introduce yourself") || text.contains("play intro") ||
+            text.contains("doom voice intro") || text.contains("manifesto") ||
+            text.contains("introduce yourself") || text.contains("play intro") ||
             text == "who are you"
         ) {
-            val introText = "Hi, I am Javries. Built to think, analyze, remember, and solve problems with precision. Awaiting your command, sir."
+            val introText = "HI BOSS — I am JAVRIES, your hands-free Iron Man voice agent. All 71 capabilities across 11 domains are online and ready for voice commands."
             _uiState.update { it.copy(lastJavriesReply = introText) }
             voiceEngine.playRawClip(R.raw.javries_intro) {
-                voiceEngine.speak(
-                    "Built to think, analyze, remember, and solve problems with precision. Awaiting your command, sir.",
-                    _uiState.value.language,
-                )
+                if (_uiState.value.voiceRepliesEnabled) {
+                    voiceEngine.speak(introText, "EN")
+                }
             }
             return true
         }
@@ -918,29 +1204,14 @@ class JavriesViewModel(
             return true
         }
 
-        if (text.contains("tamil") && (text.contains("speak") || text.contains("switch") || text.contains("mode")) ||
-            text.contains("தமிழில்")
-        ) {
-            _uiState.update { it.copy(language = "TA") }
-            voiceEngine.setLanguage("TA")
-            speakAndDisplay("சரி, இனி நான் தமிழில் பேசுகிறேன்.", "TA")
-            return true
-        }
-        if (text.contains("english") && (text.contains("speak") || text.contains("switch") || text.contains("mode"))) {
-            _uiState.update { it.copy(language = "EN") }
-            voiceEngine.setLanguage("EN")
-            speakAndDisplay("Switched to English voice mode.", "EN")
-            return true
-        }
-
-        if ((text.contains("flashlight") || text.contains("torch") || text.contains("டார்ச்")) &&
-            (text.contains("on") || text.contains("start") || text.contains("ஆன்"))
+        if ((text.contains("flashlight") || text.contains("torch")) &&
+            (text.contains("on") || text.contains("start"))
         ) {
             executeAction("FLASHLIGHT_ON", "", "", 0)
             return true
         }
-        if ((text.contains("flashlight") || text.contains("torch") || text.contains("டார்ச்")) &&
-            (text.contains("off") || text.contains("stop") || text.contains("ஆஃப்"))
+        if ((text.contains("flashlight") || text.contains("torch")) &&
+            (text.contains("off") || text.contains("stop"))
         ) {
             executeAction("FLASHLIGHT_OFF", "", "", 0)
             return true
@@ -957,11 +1228,57 @@ class JavriesViewModel(
             return true
         }
 
+        // Offline scientific calculator (Feature #47)
+        val mathBlocked = listOf("relay", "ch-", "wi-fi", "wifi", "alarm", "timer", "call", "dial", "matrix", "protocol", "feature", "phone", "pin", "channel", "open ", "turn ").any { text.contains(it) }
+        if (!mathBlocked && ScienceEngine.looksLikeMath(text)) {
+            val mathResult = ScienceEngine.evaluateQuery(text)
+            if (mathResult.isSuccess) {
+                val answer = mathResult.getOrThrow()
+                speakAndDisplay("Calculation complete. The answer is $answer.")
+                recordLog("SCIENCE", "Solved: $text = $answer", "OK")
+                return true
+            }
+        }
+
         when {
-            text.contains("catalogue") || text.contains("catalog") || text.contains("all features") ||
-                text.contains("208") || text.contains("feature list") -> {
+            text.contains("prioritize my tasks") || text.contains("prioritize tasks") ||
+                text.contains("task priority") || text.contains("most important task") -> {
+                val ranked = PredictiveEngine.prioritizeTasks(_uiState.value.tasks)
+                _uiState.update { it.copy(activeLens = VoiceLens.MEMORY) }
+                if (ranked.isEmpty()) {
+                    speakAndDisplay("You have zero pending tasks to prioritize, Boss.")
+                } else {
+                    val topSummary = ranked.take(4).mapIndexed { i, p ->
+                        "${i + 1}: ${p.task.title} (${p.tier})"
+                    }.joinToString(". ")
+                    speakAndDisplay("Top prioritized tasks. $topSummary.")
+                }
+                return true
+            }
+            text.contains("suit status") || text.contains("armor diagnostic") ||
+                text.contains("armour diagnostic") || text.contains("power core") ||
+                text.contains("tactical status") || text.contains("threat scan") ||
+                text.contains("predict battery") || text.contains("predictive analysis") ||
+                text.contains("suggest next action") || text.contains("what should i focus on") ||
+                text.contains("decision support") || text.contains("watchdog status") -> {
+                val snap = deviceController.refreshTelemetry()
+                _uiState.update { it.copy(activeLens = VoiceLens.STATUS, telemetry = snap) }
+                val diagnostic = PredictiveEngine.buildSuitDiagnosticSummary(
+                    telemetry = snap,
+                    tasks = _uiState.value.tasks,
+                    hubStatus = _uiState.value.hubStatus,
+                )
+                speakAndDisplay(diagnostic)
+                recordLog("DIAGNOSTIC", "Suit & predictive scan completed", "OK")
+                return true
+            }
+            text.contains("show matrix") || text.contains("71 features") ||
+                text.contains("iron man features") || text.contains("capability matrix") ||
+                text.contains("catalogue") || text.contains("catalog") ||
+                text.contains("all features") || text.contains("208") ||
+                text.contains("feature list") -> {
                 _uiState.update { it.copy(activeLens = VoiceLens.CATALOG) }
-                speakAndDisplay("Opening the A to Z master catalogue. Twenty-six categories and two hundred eight modules are ready.")
+                speakAndDisplay("Opening the 71-feature J.A.R.V.I.S. capability matrix across 11 domains.")
                 return true
             }
             text.contains("show memory") || text.contains("open memory") || text.contains("memory vault") ||
@@ -971,7 +1288,8 @@ class JavriesViewModel(
                 return true
             }
             text.contains("smart home") || text.contains("relay") || text.contains("iot") ||
-                text.contains("robotics") -> {
+                text.contains("robotics") || text.contains("open lab") || text.contains("lab relays") ||
+                text.contains("home sensors") -> {
                 _uiState.update { it.copy(activeLens = VoiceLens.IOT) }
                 speakAndDisplay("Opening smart home four-channel relay and robotics telemetry.")
                 return true
@@ -990,16 +1308,20 @@ class JavriesViewModel(
                 text == "status" -> {
                 val snap = deviceController.refreshTelemetry()
                 _uiState.update { it.copy(activeLens = VoiceLens.STATUS, telemetry = snap) }
+                val report = PredictiveEngine.analyze(snap, _uiState.value.tasks, _uiState.value.hubStatus)
                 speakAndDisplay(
-                    "Battery at ${snap.batteryPercent} percent, RAM usage ${snap.ramUsedPercent} percent, " +
+                    "Readiness ${report.healthScore} out of 100. Battery at ${snap.batteryPercent} percent, RAM usage ${snap.ramUsedPercent} percent, " +
                         "storage free ${snap.storageFreeGb} gigabytes, network ${snap.networkStatus}."
                 )
                 return true
             }
             text.contains("lock session") || text.contains("session lock") ||
-                text.contains("lock vault") || text.contains("lock javries") ||
-                text.contains("lock phone") || text.contains("lock screen") -> {
+                text.contains("lock vault") || text.contains("lock javries") -> {
                 lockVault()
+                return true
+            }
+            text.contains("lock phone") || text.contains("lock screen") -> {
+                executeAction("LOCK_SCREEN", "", "", 0)
                 return true
             }
             text.contains("call me") || text.contains("brief me") || text.contains("briefing call") -> {
@@ -1020,7 +1342,7 @@ class JavriesViewModel(
             }
         }
 
-        if (text == "what time is it" || text == "time" || text == "current time" || text.contains("நேரம்")) {
+        if (text == "what time is it" || text == "time" || text == "current time") {
             val now = Calendar.getInstance()
             val formatted = String.format("%02d:%02d", now.get(Calendar.HOUR_OF_DAY), now.get(Calendar.MINUTE))
             speakAndDisplay("The time is $formatted.")
@@ -1038,6 +1360,191 @@ class JavriesViewModel(
         if (text == "mute") {
             speakAndDisplay(deviceController.setVolumePercent(0))
             return true
+        }
+
+        // --- Real Android OS & Cross-App Control (via AccessibilityService) ---
+        if (text == "enable voice control" || text == "accessibility settings" || text == "open accessibility") {
+            speakAndDisplay(JavriesAccessibilityService.openAccessibilitySettings(context))
+            return true
+        }
+        if (text == "go home" || text == "home screen" || text == "press home") {
+            executeAction("GLOBAL_HOME", "", "", 0)
+            return true
+        }
+        if (text == "go back" || text == "press back" || text == "navigate back") {
+            executeAction("GLOBAL_BACK", "", "", 0)
+            return true
+        }
+        if (text == "recent apps" || text == "recents" || text == "app switcher" || text == "show recent apps") {
+            executeAction("GLOBAL_RECENTS", "", "", 0)
+            return true
+        }
+        if (text == "open notifications" || text == "show notifications" || text == "pull down notifications") {
+            executeAction("GLOBAL_NOTIFICATIONS", "", "", 0)
+            return true
+        }
+        if (text == "quick settings" || text == "open quick settings" || text == "control center") {
+            executeAction("GLOBAL_QUICK_SETTINGS", "", "", 0)
+            return true
+        }
+        if (text == "power menu" || text == "open power menu") {
+            executeAction("POWER_DIALOG", "", "", 0)
+            return true
+        }
+        if (text.contains("take screenshot") || text.contains("take a screenshot") || text == "screenshot") {
+            executeAction("TAKE_SCREENSHOT", "", "", 0)
+            return true
+        }
+        if (text == "scroll down" || text == "swipe down" || text == "page down") {
+            executeAction("SCROLL_DOWN", "", "", 0)
+            return true
+        }
+        if (text == "scroll up" || text == "swipe up" || text == "page up") {
+            executeAction("SCROLL_UP", "", "", 0)
+            return true
+        }
+        if (text == "read screen" || text == "what's on screen" || text == "what is on screen" || text == "describe screen") {
+            val svc = JavriesAccessibilityService.instance
+            if (svc == null) {
+                speakAndDisplay(JavriesAccessibilityService.openAccessibilitySettings(context))
+            } else {
+                speakAndDisplay(svc.readScreenSummary())
+            }
+            return true
+        }
+        if ((text.startsWith("tap ") || text.startsWith("click ")) &&
+            !text.contains(" and ") && !text.contains(" then ")
+        ) {
+            val label = text.removePrefix("tap ").removePrefix("click ").trim()
+            if (label.isNotEmpty() && !label.contains("orb")) {
+                executeAction("CLICK_TEXT", label, "", 0)
+                return true
+            }
+        }
+
+        // --- Real Android Media Playback Controls ---
+        when {
+            text == "pause music" || text == "pause media" || text == "pause song" || text == "pause" -> {
+                executeAction("MEDIA_CONTROL", "PAUSE", "", 0)
+                return true
+            }
+            text == "play music" || text == "resume music" || text == "resume media" || text == "play song" -> {
+                executeAction("MEDIA_CONTROL", "PLAY", "", 0)
+                return true
+            }
+            text == "next song" || text == "next track" || text == "skip song" || text == "skip track" -> {
+                executeAction("MEDIA_CONTROL", "NEXT", "", 0)
+                return true
+            }
+            text == "previous song" || text == "previous track" || text == "last song" -> {
+                executeAction("MEDIA_CONTROL", "PREVIOUS", "", 0)
+                return true
+            }
+            text == "stop music" || text == "stop media" -> {
+                executeAction("MEDIA_CONTROL", "STOP", "", 0)
+                return true
+            }
+        }
+
+        // --- Ringer Modes ---
+        if (text == "silent mode" || text == "set silent" || text == "phone silent") {
+            executeAction("RINGER_MODE", "SILENT", "", 0)
+            return true
+        }
+        if (text == "vibrate mode" || text == "set vibrate" || text == "phone vibrate") {
+            executeAction("RINGER_MODE", "VIBRATE", "", 0)
+            return true
+        }
+        if (text == "normal mode" || text == "ring mode" || text == "sound normal") {
+            executeAction("RINGER_MODE", "NORMAL", "", 0)
+            return true
+        }
+
+        // --- Files, Downloads & Video Camera (Zero-Permission SAF / Intents) ---
+        if (text == "open files" || text == "file manager" || text == "open file manager" || text == "browse files") {
+            executeAction("OPEN_FILES", "", "", 0)
+            return true
+        }
+        if (text == "open downloads" || text == "show downloads" || text == "downloads") {
+            executeAction("OPEN_DOWNLOADS", "", "", 0)
+            return true
+        }
+        if (text.contains("open video camera") || text.contains("record video") || text == "video camera") {
+            executeAction("OPEN_VIDEO_CAMERA", "", "", 0)
+            return true
+        }
+
+        // --- Installed App Management ---
+        if (text == "list apps" || text == "installed apps" || text == "my apps") {
+            val apps = deviceController.listInstalledApps(12)
+            if (apps.isEmpty()) {
+                speakAndDisplay("I could not read installed launcher apps on this device.")
+            } else {
+                speakAndDisplay("Installed apps include: ${apps.joinToString(", ")}.")
+            }
+            return true
+        }
+        if (text.startsWith("app info ") && !text.contains(" and ")) {
+            val appName = text.removePrefix("app info ").trim()
+            executeAction("OPEN_APP_INFO", appName, "", 0)
+            return true
+        }
+        if (text.startsWith("uninstall ") && !text.contains(" and ")) {
+            val appName = text.removePrefix("uninstall ").trim()
+            val res = deviceController.uninstallApp(appName)
+            speakAndDisplay(res.getOrElse { it.localizedMessage ?: "Could not uninstall $appName." })
+            return true
+        }
+
+        // --- Direct Android Settings Panels ---
+        val panelMap = mapOf(
+            "open wifi" to "wifi",
+            "wifi settings" to "wifi",
+            "wi-fi settings" to "wifi",
+            "open bluetooth" to "bluetooth",
+            "bluetooth settings" to "bluetooth",
+            "open mobile data" to "mobile_data",
+            "data settings" to "mobile_data",
+            "open hotspot" to "hotspot",
+            "hotspot settings" to "hotspot",
+            "airplane mode" to "airplane",
+            "open battery settings" to "battery",
+            "battery saver" to "battery",
+            "sound settings" to "sound",
+            "open sound settings" to "sound",
+            "display settings" to "display",
+            "open display settings" to "display",
+            "storage settings" to "storage",
+            "open storage settings" to "storage",
+            "do not disturb" to "dnd",
+            "open dnd" to "dnd",
+            "developer options" to "developer",
+            "apps settings" to "apps",
+            "open apps settings" to "apps",
+            "notification settings" to "notifications",
+            "open location" to "location",
+            "gps settings" to "location",
+        )
+        panelMap.entries.firstOrNull { text == it.key || text.contains(it.key) }?.let { (_, panel) ->
+            executeAction("OPEN_PANEL", panel, "", 0)
+            return true
+        }
+
+        // --- Instant Direct Single-App Launcher (when not chained into a multi-step command) ---
+        if ((text.startsWith("open ") || text.startsWith("launch ")) &&
+            !text.contains(" and ") && !text.contains(" then ") && !text.contains(",")
+        ) {
+            val appQuery = text.removePrefix("open ").removePrefix("launch ").trim()
+            val reserved = listOf("chat", "memory", "smart home", "lab", "logs", "vision", "matrix", "catalogue", "catalog", "terminal", "files", "downloads")
+            if (appQuery.isNotEmpty() && reserved.none { appQuery.contains(it) }) {
+                val res = deviceController.openAppByName(appQuery)
+                if (res.isSuccess) {
+                    val msg = res.getOrThrow()
+                    recordLog("DEVICE", msg, "OK")
+                    speakAndDisplay(msg)
+                    return true
+                }
+            }
         }
 
         return false
@@ -1125,7 +1632,7 @@ class JavriesViewModel(
                 val k = target.ifBlank { "Memory" }
                 val v = extra.ifBlank { target }
                 repository.remember(k, v)
-                cloudRepository.saveMemory(k, v)
+                if (isCloudSignedIn) cloudRepository.saveMemory(k, v)
                 recordLog("MEMORY", "Saved: $k", "OK")
             }
             "SEARCH_MEMORY" -> {
@@ -1144,8 +1651,10 @@ class JavriesViewModel(
                     it.key.contains(target, true) || it.value.contains(target, true)
                 }
                 matching.forEach { m ->
-                    memoryCloudIds[m.id]?.let { cloudId ->
-                        cloudRepository.deleteMemory(cloudId)
+                    if (isCloudSignedIn) {
+                        memoryCloudIds[m.id]?.let { cloudId ->
+                            cloudRepository.deleteMemory(cloudId)
+                        }
                     }
                 }
                 val localCount = repository.forget(target)
@@ -1156,31 +1665,33 @@ class JavriesViewModel(
             "ADD_TASK" -> {
                 val t = target.ifBlank { extra }
                 repository.addTask(t, "TASK")
-                cloudRepository.addTask(t, "TASK")
+                if (isCloudSignedIn) cloudRepository.addTask(t, "TASK")
                 recordLog("TASK", "Added task: $t", "OK")
             }
             "ADD_NOTE" -> {
                 val t = target.ifBlank { extra }
                 repository.addTask(t, "NOTE")
-                cloudRepository.addTask(t, "NOTE")
+                if (isCloudSignedIn) cloudRepository.addTask(t, "NOTE")
                 recordLog("NOTE", "Saved note: $t", "OK")
             }
             "ADD_GOAL" -> {
                 val t = target.ifBlank { extra }
                 repository.addTask(t, "GOAL")
-                cloudRepository.addTask(t, "GOAL")
+                if (isCloudSignedIn) cloudRepository.addTask(t, "GOAL")
                 recordLog("GOAL", "Added goal: $t", "OK")
             }
             "ADD_HABIT" -> {
                 val t = target.ifBlank { extra }
                 repository.addTask(t, "HABIT")
-                cloudRepository.addTask(t, "HABIT")
+                if (isCloudSignedIn) cloudRepository.addTask(t, "HABIT")
                 recordLog("HABIT", "Added habit: $t", "OK")
             }
             "COMPLETE_TASK" -> {
                 repository.completeTask(target)
-                _uiState.value.tasks.firstOrNull { it.title.contains(target, true) }?.let { match ->
-                    taskCloudIds[match.id]?.let { cid -> cloudRepository.updateTaskCompleted(cid, true) }
+                if (isCloudSignedIn) {
+                    _uiState.value.tasks.firstOrNull { it.title.contains(target, true) }?.let { match ->
+                        taskCloudIds[match.id]?.let { cid -> cloudRepository.updateTaskCompleted(cid, true) }
+                    }
                 }
                 recordLog("TASK", "Completed: $target", "OK")
             }
@@ -1195,13 +1706,34 @@ class JavriesViewModel(
                             it.type.equals(target, ignoreCase = true)
                     }
                 }
-                match.forEach { node ->
-                    repository.setIotState(node.nodeId, turnOn)
-                    cloudRepository.updateIotNodeActive(node.nodeId, turnOn)
-                    deviceController.triggerIotRelay(node.endpointUrl, turnOn)
+                var confirmed = 0
+                var failed = 0
+                var localOnly = 0
+                for (node in match) {
+                    val res = deviceController.triggerIotRelay(node.endpointUrl, turnOn)
+                    when (res.outcome) {
+                        RelayOutcome.HARDWARE_CONFIRMED -> {
+                            confirmed++
+                            repository.setIotState(node.nodeId, turnOn)
+                            if (isCloudSignedIn) {
+                                cloudRepository.updateIotNodeActive(node.nodeId, turnOn)
+                            }
+                        }
+                        RelayOutcome.LOCAL_ONLY_NO_HUB -> {
+                            localOnly++
+                            repository.setIotState(node.nodeId, turnOn)
+                            if (isCloudSignedIn) {
+                                cloudRepository.updateIotNodeActive(node.nodeId, turnOn)
+                            }
+                        }
+                        RelayOutcome.FAILED -> failed++
+                    }
                 }
                 _uiState.update { it.copy(activeLens = VoiceLens.IOT) }
-                recordLog("IOT", "Relay $target -> ${if (turnOn) "ON" else "OFF"}", "OK")
+                recordLog("IOT", "Voice relay $target -> ${if (turnOn) "ON" else "OFF"} ($confirmed ok, $localOnly local, $failed failed)", if (failed > 0) "ERROR" else "OK")
+                if (failed > 0) {
+                    speakAndDisplay("$failed relay command${if (failed == 1) "" else "s"} failed to confirm with hardware.")
+                }
             }
             "OPEN_LENS" -> {
                 val lens = runCatching { VoiceLens.valueOf(target.uppercase()) }.getOrDefault(VoiceLens.NONE)
@@ -1210,9 +1742,8 @@ class JavriesViewModel(
             "CLOSE_LENS" -> dismissLens()
             "OPEN_VISION_PICKER" -> triggerVisionPicker()
             "SWITCH_LANGUAGE" -> {
-                val lang = if (target.equals("TA", true) || target.contains("tamil", true)) "TA" else "EN"
-                _uiState.update { it.copy(language = lang) }
-                voiceEngine.setLanguage(lang)
+                _uiState.update { it.copy(language = "EN") }
+                voiceEngine.setLanguage("EN")
             }
             "SET_OFFLINE_MODE" -> {
                 val enable = extra.equals("ON", true) || target.equals("ON", true)
@@ -1259,21 +1790,172 @@ class JavriesViewModel(
                 voiceEngine.stopSpeaking()
                 _uiState.update { it.copy(activeLens = VoiceLens.NONE, pendingConfirmation = null) }
             }
+            "GLOBAL_HOME" -> runAccessibilityAction("Home screen") { it.goHome() }
+            "GLOBAL_BACK" -> runAccessibilityAction("Back") { it.goBack() }
+            "GLOBAL_RECENTS" -> runAccessibilityAction("Recent apps") { it.openRecents() }
+            "GLOBAL_NOTIFICATIONS" -> runAccessibilityAction("Notifications") { it.openNotifications() }
+            "GLOBAL_QUICK_SETTINGS" -> runAccessibilityAction("Quick settings") { it.openQuickSettings() }
+            "POWER_DIALOG" -> runAccessibilityAction("Power menu") { it.openPowerDialog() }
+            "TAKE_SCREENSHOT" -> runAccessibilityAction("Screenshot") { it.takeScreenshot() }
+            "LOCK_SCREEN" -> {
+                val svc = JavriesAccessibilityService.instance
+                if (svc != null && svc.lockScreen()) {
+                    recordLog("DEVICE", "Screen locked via Accessibility", "OK")
+                    speakAndDisplay("Screen locked.")
+                } else {
+                    lockVault()
+                    speakAndDisplay(JavriesAccessibilityService.openAccessibilitySettings(context))
+                }
+            }
+            "SCROLL_DOWN" -> runAccessibilityAction("Scroll down") { it.scrollScreen(forward = true) }
+            "SCROLL_UP" -> runAccessibilityAction("Scroll up") { it.scrollScreen(forward = false) }
+            "CLICK_TEXT" -> {
+                val svc = JavriesAccessibilityService.instance
+                if (svc == null) {
+                    speakAndDisplay(JavriesAccessibilityService.openAccessibilitySettings(context))
+                } else {
+                    val res = svc.clickByText(target)
+                    val msg = res.getOrElse { it.localizedMessage ?: "Could not find $target on screen." }
+                    recordLog("ACCESSIBILITY", msg, if (res.isSuccess) "OK" else "ERROR")
+                    speakAndDisplay(msg)
+                }
+            }
+            "MEDIA_CONTROL" -> {
+                val msg = deviceController.controlMedia(target.ifBlank { extra })
+                recordLog("MEDIA", msg, "OK")
+                speakAndDisplay(msg)
+            }
+            "RINGER_MODE" -> {
+                val msg = deviceController.setRingerMode(target.ifBlank { extra })
+                recordLog("DEVICE", msg, "OK")
+                speakAndDisplay(msg)
+            }
+            "OPEN_FILES" -> {
+                val msg = deviceController.openFiles()
+                recordLog("FILES", msg, "OK")
+                speakAndDisplay(msg)
+            }
+            "OPEN_DOWNLOADS" -> {
+                val msg = deviceController.openDownloads()
+                recordLog("FILES", msg, "OK")
+                speakAndDisplay(msg)
+            }
+            "OPEN_APP_INFO" -> {
+                val res = deviceController.openAppInfo(target)
+                val msg = res.getOrElse { it.localizedMessage ?: "Could not open app info." }
+                recordLog("DEVICE", msg, if (res.isSuccess) "OK" else "ERROR")
+                speakAndDisplay(msg)
+            }
+            "OPEN_VIDEO_CAMERA" -> {
+                val msg = deviceController.openCameraMode(video = true)
+                recordLog("CAMERA", msg, "OK")
+                speakAndDisplay(msg)
+            }
+        }
+    }
+
+    private suspend fun runAccessibilityAction(
+        label: String,
+        block: (JavriesAccessibilityService) -> Boolean,
+    ) {
+        val svc = JavriesAccessibilityService.instance
+        if (svc == null) {
+            recordLog("ACCESSIBILITY", "Prompted user to enable for: $label", "PENDING")
+            speakAndDisplay(JavriesAccessibilityService.openAccessibilitySettings(context))
+            return
+        }
+        val ok = block(svc)
+        recordLog("ACCESSIBILITY", "$label -> ${if (ok) "OK" else "FAILED"}", if (ok) "OK" else "ERROR")
+        speakAndDisplay(if (ok) "$label done." else "$label is unavailable on this screen or Android version.")
+    }
+
+    private suspend fun runAgentPlan(plan: AgentPlan) {
+        val logLines = mutableListOf(ensureHiBoss(plan.goalSummary))
+        _uiState.update {
+            it.copy(
+                activeLens = VoiceLens.CHAT,
+                orbState = OrbState.THINKING,
+                streamingReply = logLines.joinToString("\n"),
+            )
+        }
+        recordLog("ULTRON", "Starting plan (${plan.steps.size} steps): ${plan.goalSummary}", "OK")
+
+        for (step in plan.steps) {
+            val label = step.description.ifBlank { step.action.replace("_", " ").lowercase() }
+            try {
+                executeAction(step.action, step.target, step.extra, step.numberValue)
+                logLines.add("• $label — DONE")
+                recordLog("ULTRON", "Step OK: $label", "OK")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val err = e.localizedMessage ?: "failed"
+                logLines.add("• $label — FAILED ($err)")
+                recordLog("ULTRON", "Step FAILED: $label ($err)", "ERROR")
+            }
+            _uiState.update { it.copy(streamingReply = logLines.joinToString("\n")) }
+            delay(180L)
+        }
+
+        // Append live telemetry snapshot when running diagnostic protocol
+        if (plan.steps.any { it.action == "READ_STATUS" }) {
+            val snap = deviceController.refreshTelemetry()
+            logLines.add("")
+            logLines.add(
+                "Telemetry: Battery ${snap.batteryPercent}% (${String.format(Locale.US, "%.1f", snap.batteryTempC)}°C) • RAM ${snap.ramUsedPercent}% • Storage ${snap.storageFreeGb} GB free • Network ${snap.networkStatus} • Hub ${_uiState.value.hubStatus}"
+            )
+        }
+
+        val locked = plan.steps.any { it.action == "LOCK_VAULT" }
+        val finalReport = logLines.joinToString("\n")
+        _uiState.update {
+            it.copy(
+                activeLens = if (locked) VoiceLens.NONE else VoiceLens.CHAT,
+                streamingReply = "",
+                lastJavriesReply = finalReport,
+                orbState = if (it.offlineMode || !it.telemetry.isConnected) OrbState.OFFLINE else OrbState.IDLE,
+            )
+        }
+        repository.recordMessage("JAVRIES", finalReport, "EN")
+        if (isCloudSignedIn) {
+            cloudRepository.recordMessage("JAVRIES", finalReport, "EN")
+        }
+        if (_uiState.value.voiceRepliesEnabled && !locked) {
+            val doneCount = logLines.count { it.endsWith("— DONE") }
+            val cleanGoal = plan.goalSummary.removePrefix("HI BOSS — ").removePrefix("HI BOSS").trim()
+            voiceEngine.speak("HI BOSS, $cleanGoal $doneCount of ${plan.steps.size} steps completed.", "EN")
         }
     }
 
     private suspend fun recordLog(module: String, action: String, status: String) {
         repository.log(module, action, status)
-        cloudRepository.logActivity(module, action, status)
+        if (isCloudSignedIn) {
+            cloudRepository.logActivity(module, action, status)
+        }
     }
 
-    private fun speakAndDisplay(reply: String, language: String = _uiState.value.language) {
-        _uiState.update { it.copy(lastJavriesReply = reply) }
+    private fun speakAndDisplay(reply: String, @Suppress("UNUSED_PARAMETER") language: String = "EN") {
+        val prefixed = ensureHiBoss(reply)
+        _uiState.update { it.copy(lastJavriesReply = prefixed) }
         viewModelScope.launch {
-            repository.recordMessage("JAVRIES", reply, language)
-            cloudRepository.recordMessage("JAVRIES", reply, language)
+            repository.recordMessage("JAVRIES", prefixed, "EN")
+            if (isCloudSignedIn) {
+                cloudRepository.recordMessage("JAVRIES", prefixed, "EN")
+            }
         }
-        voiceEngine.speak(reply, language)
+        if (_uiState.value.voiceRepliesEnabled) {
+            voiceEngine.speak(prefixed, "EN")
+        }
+    }
+
+    fun onAppBackground() {
+        deviceController.stopSensors()
+        voiceEngine.pause()
+    }
+
+    fun onAppForeground() {
+        deviceController.startSensors()
+        voiceEngine.resume(_uiState.value.hasMicPermission)
     }
 
     override fun onCleared() {

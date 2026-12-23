@@ -72,7 +72,9 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.data.catalog.FeatureCatalog
+import com.example.agent.PredictiveEngine
+import com.example.data.catalog.CapabilityStatus
+import com.example.data.catalog.IronManCapabilities
 import com.example.ui.JavriesUiState
 import com.example.ui.VoiceLens
 import com.example.ui.theme.EmeraldBright
@@ -146,9 +148,9 @@ fun VoiceLensOverlay(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = when (state.activeLens) {
-                                VoiceLens.CATALOG -> "A–Z MASTER CATALOGUE"
+                                VoiceLens.CATALOG -> "J.A.R.V.I.S. 71-FEATURE MATRIX"
                                 VoiceLens.MEMORY -> "TASKS, CALLS & MEMORY"
-                                VoiceLens.STATUS -> "DIAGNOSTICS & SENSORS"
+                                VoiceLens.STATUS -> "SUIT DIAGNOSTICS & TELEMETRY"
                                 VoiceLens.IOT -> "SMART HOME AUTO-CONNECT"
                                 VoiceLens.VISION -> "VISION & CAMERA SCANNER"
                                 VoiceLens.LOGS -> "SECURITY & ACTIVITY LOG"
@@ -185,7 +187,7 @@ fun VoiceLensOverlay(
                 Spacer(modifier = Modifier.height(10.dp))
 
                 when (state.activeLens) {
-                    VoiceLens.CATALOG -> CatalogLensContent()
+                    VoiceLens.CATALOG -> CatalogLensContent(onQuickChatCommand = onQuickChatCommand)
                     VoiceLens.MEMORY -> MemoryLensContent(
                         state = state,
                         onToggleTask = onToggleTask,
@@ -214,11 +216,22 @@ fun VoiceLensOverlay(
 }
 
 @Composable
-private fun CatalogLensContent() {
+private fun CatalogLensContent(onQuickChatCommand: (String) -> Unit) {
+    val allItems = remember { IronManCapabilities.domains.flatMap { it.items } }
+    val liveCount = remember { allItems.count { it.status == CapabilityStatus.LIVE } }
+    val localCount = remember { allItems.count { it.status == CapabilityStatus.LOCAL } }
+    val bridgeCount = remember { allItems.count { it.status == CapabilityStatus.BRIDGE } }
+    val hudCount = remember { allItems.count { it.status == CapabilityStatus.SIMULATED_HUD } }
+
     Column(modifier = Modifier.fillMaxSize()) {
         Text(
-            text = "${FeatureCatalog.totalCategories} CATEGORIES  •  ${FeatureCatalog.totalFeatures} VOICE MODULES",
+            text = "${IronManCapabilities.domains.size} DOMAINS  •  ${IronManCapabilities.totalCount} CAPABILITIES  •  TAP ANY TO RUN",
             style = MaterialTheme.typography.labelMedium.copy(color = EmeraldBright),
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = "$liveCount LIVE  •  $localCount LOCAL  •  $bridgeCount BRIDGE  •  $hudCount HUD TELEMETRY",
+            style = MaterialTheme.typography.labelSmall.copy(color = HudTextMuted, fontSize = 10.sp),
         )
         Spacer(modifier = Modifier.height(8.dp))
         LazyColumn(
@@ -226,52 +239,70 @@ private fun CatalogLensContent() {
             verticalArrangement = Arrangement.spacedBy(10.dp),
             contentPadding = PaddingValues(bottom = 12.dp),
         ) {
-            items(FeatureCatalog.categories, key = { it.letter }) { category ->
+            items(IronManCapabilities.domains, key = { it.id }) { domain ->
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(RoundedCornerShape(8.dp))
                         .background(ForestElevated.copy(alpha = 0.65f))
-                        .border(0.5.dp, EmeraldSubtleBorder, RoundedCornerShape(6.dp))
+                        .border(0.6.dp, EmeraldSubtleBorder, RoundedCornerShape(8.dp))
                         .padding(12.dp),
                 ) {
                     Text(
-                        text = "${category.letter} — ${category.title.uppercase(Locale.getDefault())}",
+                        text = "${domain.id}. ${domain.title.uppercase(Locale.getDefault())}",
                         style = MaterialTheme.typography.labelLarge.copy(
                             color = EmeraldNeon,
                             fontWeight = FontWeight.Bold,
                         ),
                     )
                     Spacer(modifier = Modifier.height(6.dp))
-                    category.features.forEach { feature ->
+                    domain.items.forEach { item ->
+                        val badgeColor = when (item.status) {
+                            CapabilityStatus.LIVE -> EmeraldNeon
+                            CapabilityStatus.LOCAL -> HudOfflineTeal
+                            CapabilityStatus.BRIDGE -> HudAmberAlert
+                            CapabilityStatus.SIMULATED_HUD -> HudTextSecondary
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(vertical = 3.dp),
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { onQuickChatCommand(item.sampleCommand) }
+                                .padding(horizontal = 4.dp, vertical = 6.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.Top,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "${feature.code}  ${feature.title}",
+                                    text = "${item.number}. ${item.title}",
                                     style = MaterialTheme.typography.bodyMedium.copy(
                                         color = HudTextPrimary,
                                         fontWeight = FontWeight.SemiBold,
                                     ),
                                 )
                                 Text(
-                                    text = "Say: \"${feature.voiceHint}\"",
+                                    text = "Say: \"${item.sampleCommand}\"",
                                     style = MaterialTheme.typography.labelSmall.copy(color = HudTextMuted),
                                 )
                             }
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = feature.engine.name.replace("_", " "),
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    color = EmeraldBright,
-                                    fontSize = 9.sp,
-                                ),
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(badgeColor.copy(alpha = 0.14f))
+                                    .border(0.6.dp, badgeColor.copy(alpha = 0.7f), RoundedCornerShape(4.dp))
+                                    .padding(horizontal = 6.dp, vertical = 3.dp),
+                            ) {
+                                Text(
+                                    text = item.status.label,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = badgeColor,
+                                        fontSize = 8.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    ),
+                                )
+                            }
                         }
                     }
                 }
@@ -565,24 +596,77 @@ private fun MemoryLensContent(
 @Composable
 private fun StatusLensContent(state: JavriesUiState) {
     val t = state.telemetry
+    val report = remember(t, state.tasks, state.hubStatus) {
+        PredictiveEngine.analyze(t, state.tasks, state.hubStatus)
+    }
+    val scoreColor = when {
+        report.healthScore >= 80 -> EmeraldNeon
+        report.healthScore >= 50 -> HudAmberAlert
+        else -> HudCoralError
+    }
     val rows = listOf(
-        "Battery Core" to "${t.batteryPercent}% (${if (t.isCharging) "Charging" else "Discharging"})",
+        "Power Core (Battery)" to "${t.batteryPercent}% (${if (t.isCharging) "Charging" else "Discharging"})",
+        "Estimated Runtime" to report.batteryEstimateText,
         "Thermal Sensor" to String.format(Locale.US, "%.1f °C", t.batteryTempC),
         "RAM Utilization" to "${t.ramUsedPercent}% used",
         "Internal Storage" to "${t.storageFreeGb} GB free",
         "Network Link" to if (state.offlineMode) "Private Offline Mode" else t.networkStatus,
+        "Smart Home Hub" to state.hubStatus,
         "Media Volume" to "${t.volumePercent}%",
         "HUD Brightness" to "${t.brightnessPercent}%",
         "Flashlight" to if (t.flashlightOn) "ACTIVE" else "OFF",
         "Accelerometer" to String.format(Locale.US, "%.2f m/s²", t.accelMagnitude),
         "Ambient Light" to if (t.lightLux >= 0f) String.format(Locale.US, "%.0f lux", t.lightLux) else "N/A",
-        "Voice Language" to if (state.language == "TA") "Tamil + English (ta-IN)" else "English + Tamil (en-IN)",
-        "AI Core" to "Firebase AI Logic (Hybrid Failover)",
+        "Voice Engine" to "English Deep Baritone + Doom Intro",
+        "AI Core" to "Firebase AI Logic + Offline Core",
     )
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
+        contentPadding = PaddingValues(bottom = 12.dp),
     ) {
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(ForestElevated.copy(alpha = 0.78f))
+                    .border(1.dp, scoreColor.copy(alpha = 0.8f), RoundedCornerShape(8.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "PREDICTIVE SYSTEM READINESS",
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            color = EmeraldBright,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                    )
+                    Text(
+                        text = "${report.healthScore} / 100",
+                        style = MaterialTheme.typography.titleLarge.copy(
+                            color = scoreColor,
+                            fontWeight = FontWeight.ExtraBold,
+                        ),
+                    )
+                }
+                Text(
+                    text = "Computed live from device battery, thermal, RAM, storage, and network sensors.",
+                    style = MaterialTheme.typography.labelSmall.copy(color = HudTextMuted),
+                )
+                report.recommendations.forEach { rec ->
+                    Text(
+                        text = "• $rec",
+                        style = MaterialTheme.typography.bodySmall.copy(color = HudTextPrimary),
+                    )
+                }
+            }
+        }
         items(rows) { (k, v) ->
             Row(
                 modifier = Modifier
@@ -594,13 +678,58 @@ private fun StatusLensContent(state: JavriesUiState) {
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(text = k, style = MaterialTheme.typography.labelMedium.copy(color = HudTextMuted))
+                Spacer(modifier = Modifier.width(8.dp))
                 Text(
                     text = v,
                     style = MaterialTheme.typography.labelLarge.copy(
                         color = HudTextPrimary,
                         fontWeight = FontWeight.Bold,
                     ),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
+            }
+        }
+        if (report.prioritizedTasks.isNotEmpty()) {
+            item {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "PRIORITIZED OBJECTIVES (${report.prioritizedTasks.size})",
+                    style = MaterialTheme.typography.labelMedium.copy(color = EmeraldNeon, fontWeight = FontWeight.Bold),
+                )
+            }
+            items(report.prioritizedTasks.take(5), key = { "prio_${it.task.id}" }) { p ->
+                val tierColor = when (p.tier) {
+                    "CRITICAL" -> HudCoralError
+                    "HIGH" -> HudAmberAlert
+                    else -> EmeraldBright
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(ForestElevated.copy(alpha = 0.55f))
+                        .border(0.5.dp, tierColor.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = p.task.title,
+                        style = MaterialTheme.typography.bodyMedium.copy(color = HudTextPrimary),
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = p.tier,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = tierColor,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                    )
+                }
             }
         }
     }
@@ -875,7 +1004,7 @@ private fun VisionLensContent(
 
 @Composable
 private fun LogsLensContent(state: JavriesUiState) {
-    val fmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    val fmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(6.dp),

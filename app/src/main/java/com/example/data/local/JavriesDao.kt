@@ -92,6 +92,9 @@ interface JavriesDao {
     @Query("SELECT * FROM reminder_schedules ORDER BY hour ASC, minute ASC")
     fun observeSchedules(): Flow<List<ReminderScheduleEntry>>
 
+    @Query("SELECT * FROM reminder_schedules WHERE enabled = 1")
+    suspend fun getEnabledSchedules(): List<ReminderScheduleEntry>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertSchedule(entry: ReminderScheduleEntry): Long
 

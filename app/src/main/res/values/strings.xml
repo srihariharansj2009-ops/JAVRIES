@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">JAVRIES</string>
+    <string name="accessibility_service_description">Allows JAVRIES voice commands to navigate Android (Home, Back, Recents, Notifications, Quick Settings, Screenshots, Scroll, Tap buttons by name) and read visible screen labels hands-free.</string>
 </resources>

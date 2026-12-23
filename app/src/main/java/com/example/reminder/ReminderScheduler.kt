@@ -95,15 +95,16 @@ object ReminderScheduler {
         alarmManager.cancel(pendingIntent)
     }
 
-    fun buildOpenCallIntent(context: Context, label: String): PendingIntent {
+    fun buildOpenCallIntent(context: Context, requestId: Int, label: String): PendingIntent {
         val openIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra(EXTRA_INCOMING_BRIEFING, true)
             putExtra(EXTRA_BRIEFING_LABEL, label)
+            putExtra(EXTRA_BRIEFING_ID, requestId)
         }
         return PendingIntent.getActivity(
             context,
-            label.hashCode(),
+            requestId,
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )

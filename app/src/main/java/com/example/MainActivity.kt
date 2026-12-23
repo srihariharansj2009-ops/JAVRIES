@@ -31,7 +31,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.credentials.CredentialManager
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
@@ -41,7 +44,6 @@ import com.example.data.cloud.JavriesCloudRepository
 import com.example.reminder.ReminderScheduler
 import com.example.ui.JavriesScreen
 import com.example.ui.JavriesViewModel
-import com.example.ui.auth.AuthScreen
 import com.example.ui.auth.signOutJavries
 import com.example.ui.theme.JavriesTheme
 import com.google.firebase.Firebase
@@ -141,21 +143,17 @@ private fun AppContent(
         onDispose { Firebase.auth.removeAuthStateListener(listener) }
     }
 
-    val user = currentUser
-    if (user == null) {
-        AuthScreen(onAuthSuccess = { currentUser = Firebase.auth.currentUser })
-    } else {
-        val uid = user.uid
-        key(uid) {
-            AuthenticatedJavriesHost(
-                currentUserId = uid,
-                userEmail = user.email.orEmpty(),
-                incomingBriefing = incomingBriefing,
-                onConsumeBriefing = onConsumeBriefing,
-                onSetBrightness = onSetBrightness,
-                decodeScaledBitmap = decodeScaledBitmap,
-            )
-        }
+    val uid = currentUser?.uid.orEmpty()
+    val hostKey = uid.ifBlank { "local_guest" }
+    key(hostKey) {
+        AuthenticatedJavriesHost(
+            currentUserId = uid,
+            userEmail = currentUser?.email.orEmpty(),
+            incomingBriefing = incomingBriefing,
+            onConsumeBriefing = onConsumeBriefing,
+            onSetBrightness = onSetBrightness,
+            decodeScaledBitmap = decodeScaledBitmap,
+        )
     }
 }
 
@@ -173,7 +171,7 @@ private fun AuthenticatedJavriesHost(
     val credentialManager = remember(context) { CredentialManager.create(context) }
 
     val viewModel: JavriesViewModel = viewModel(
-        key = currentUserId,
+        key = currentUserId.ifBlank { "local_guest" },
         factory = viewModelFactory {
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY]) {
@@ -191,6 +189,19 @@ private fun AuthenticatedJavriesHost(
         },
     )
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> viewModel.onAppBackground()
+                Lifecycle.Event.ON_RESUME -> viewModel.onAppForeground()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -316,6 +327,13 @@ private fun AuthenticatedJavriesHost(
         onOpenSecuritySettings = viewModel::openSecuritySettings,
         onChatInputChanged = viewModel::onChatInputChanged,
         onSendChat = viewModel::submitChatMessage,
+        onSetChatMode = viewModel::setChatMode,
+        onToggleLanguage = viewModel::toggleLanguage,
+        onStopSpeaking = viewModel::stopSpeaking,
+        onNewChat = viewModel::clearChat,
+        onRegenerate = viewModel::regenerateLastResponse,
+        onToggleVoiceReplies = viewModel::toggleVoiceReplies,
+        onSpeakMessage = viewModel::speakMessage,
         onOpenVisionPicker = viewModel::triggerVisionPicker,
     )
 }

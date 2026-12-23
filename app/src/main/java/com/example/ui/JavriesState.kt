@@ -41,12 +41,13 @@ data class PendingConfirmation(
 data class JavriesUiState(
     val orbState: OrbState = OrbState.IDLE,
     val activeLens: VoiceLens = VoiceLens.NONE,
-    val language: String = "EN", // "EN" or "TA"
+    val language: String = "EN", // English-only
     val continuousListening: Boolean = true,
+    val voiceRepliesEnabled: Boolean = true,
     val offlineMode: Boolean = false,
     val hasMicPermission: Boolean = false,
     val lastUserTranscript: String = "",
-    val lastJavriesReply: String = "Systems online. Speak or type to me anytime.",
+    val lastJavriesReply: String = "HI BOSS — Systems online. Ask me anything.",
     val partialTranscript: String = "",
     val audioAmplitude: Float = 0f,
     val statusBanner: String = "",
@@ -63,6 +64,8 @@ data class JavriesUiState(
     val incomingBriefingLabel: String? = null,
     val requestDeviceUnlockTick: Int = 0,
     val chatInputText: String = "",
+    val chatMode: String = "CHAT", // "CHAT" or "CODE"
+    val streamingReply: String = "",
     val catalogFilterLetter: String = "ALL",
     val pendingConfirmation: PendingConfirmation? = null,
     val visionPreviewBitmap: Bitmap? = null,

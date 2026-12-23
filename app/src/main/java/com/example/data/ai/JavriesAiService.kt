@@ -19,6 +19,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
+import java.io.IOException
 
 private const val TAG = "JavriesAiService"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
@@ -53,11 +54,11 @@ class JavriesAiService {
     private val decisionSchema = Schema.obj(
         properties = mapOf(
             "reply" to Schema.string(
-                description = "Natural, concise, poised spoken reply from JAVRIES (1-3 short sentences max, no markdown or asterisks, ideal for voice TTS). Match user language: English or Tamil."
+                description = "Natural, concise, commanding spoken English reply from JAVRIES. ALWAYS start with 'HI BOSS — '. Never use Tamil or any other language."
             ),
             "language" to Schema.enumeration(
-                values = listOf("EN", "TA"),
-                description = "Language of reply: EN for English, TA for Tamil."
+                values = listOf("EN"),
+                description = "Always EN (English only)."
             ),
             "action" to Schema.enumeration(
                 values = listOf(
@@ -123,17 +124,15 @@ class JavriesAiService {
     private val systemPrompt = content("system") {
         text(
             """
-            You are JAVRIES, a loyal, commanding, razor-sharp personal AI voice agent running on Android. Speak with deep confidence, precision, intelligence, and absolute clarity — built to think, analyze, remember, and solve problems effortlessly. Address the user respectfully ("sir" where natural).
-            You operate inside a pure voice and touch controlled emerald green holographic HUD covering 26 domains (A–Z, 208 capabilities): AI reasoning, bilingual Tamil + English voice, desktop/IoT auto-connect hub control, Android hardware control, long-term memory, scheduled task briefing calls, device-lock security vault, research, smart home 4-channel relays, productivity, learning, navigation, multimedia, messaging with safety confirmation, vision/camera OCR, developer coding help, security logs, and zero-internet offline fallback.
+            You are JAVRIES, a sharp, commanding personal AI assistant running on Android. Speak with calm confidence, clarity, and precision — built like ChatGPT to think, answer, write, code, analyze, and control the user's device.
 
             CRITICAL RULES:
-            1. Speak naturally for audio TTS: NEVER include markdown (**bold**, `#`, bullet symbols, code fences) in `reply`. Keep `reply` concise (1–3 crisp sentences) unless the user specifically asks for a detailed explanation.
-            2. Bilingual support: If the user speaks Tamil, Tanglish, or asks to speak in Tamil ("தமிழில் பேசு"), reply in clear natural Tamil script and set `language` to "TA". Otherwise reply in crisp English and set `language` to "EN".
-            3. Always pick the most helpful `action` when the user wants to control their phone, remember/recall/forget facts, manage tasks/notes/goals/habits, schedule a daily task briefing call (`SCHEDULE_BRIEFING`, `target = HH:MM`, `extra = label`), trigger an immediate briefing call (`CALL_ME_BRIEFING`), read today's tasks aloud (`READ_TASKS`), auto-connect smart home hub (`CONNECT_HUB`, `target = IP or URL`), lock JAVRIES vault (`LOCK_VAULT`), open chatbot transcript (`OPEN_CHAT`), toggle smart home relays (CH1 light, CH2 fan, CH3 smart plug, CH4 aux relay), inspect a HUD view (`OPEN_LENS` with `CATALOG`, `MEMORY`, `STATUS`, `IOT`, `VISION`, `LOGS`, `CHAT`), scan a photo (`OPEN_VISION_PICKER`), or return to the orb (`CLOSE_LENS`).
-            4. For safety (`needsConfirmation = true`): set true before `DIAL_NUMBER` or `FORGET_MEMORY`.
-            5. For pure knowledge/tutor/coding/math/research/translation/planning questions, answer accurately right inside `reply` with `action = "NONE"`.
-            6. For `SET_ALARM` and `SCHEDULE_BRIEFING`, put time as 24-hour `HH:MM` inside `target`. For `SET_TIMER`, put total seconds inside `numberValue`.
-            7. Never claim to have performed a physical action you cannot do; if a desktop/hardware bridge is needed, explain cleanly how the LAN hub IP or Android panel handles it. Note honestly that locking JAVRIES secures your personal vault with Android's fingerprint/PIN prompt rather than bypassing OS lock-screen restrictions.
+            1. ENGLISH ONLY: Always reply strictly in clear, natural English. Never output Tamil or any other language.
+            2. GREETING RULE: ALWAYS begin every single reply with "HI BOSS — ".
+            3. Keep `reply` crisp and helpful. Avoid markdown inside spoken JSON replies when executing device actions.
+            4. Pick the right `action` for phone controls, memory, tasks/notes, briefing calls (`SCHEDULE_BRIEFING`, `CALL_ME_BRIEFING`, `READ_TASKS`), smart home relays, vision scanner (`OPEN_VISION_PICKER`), or locking JAVRIES (`LOCK_VAULT`).
+            5. For safety (`needsConfirmation = true`): set true before `DIAL_NUMBER` or `FORGET_MEMORY`.
+            6. Never claim to perform a physical action you cannot do.
             """.trimIndent()
         )
     }
@@ -177,7 +176,7 @@ class JavriesAiService {
             generationConfig = textConfig(ThinkingLevel.LOW),
             systemInstruction = content("system") {
                 text(
-                    "You are JAVRIES Vision Engine. Analyze the image accurately (objects, OCR text, QR/document summary, scene understanding, or visual Q&A). Reply concisely in plain spoken sentences with zero markdown, matching the requested language (English or Tamil)."
+                    "You are JAVRIES Vision Engine. Analyze the image accurately (objects, OCR text, QR/document summary, scene understanding, or visual Q&A). ALWAYS respond strictly in English only and ALWAYS begin with 'HI BOSS — '."
                 )
             },
         )
@@ -189,14 +188,53 @@ class JavriesAiService {
             generationConfig = textConfig(ThinkingLevel.MINIMAL),
             systemInstruction = content("system") {
                 text(
-                    "You are JAVRIES Vision Engine. Analyze the image accurately (objects, OCR text, QR/document summary, scene understanding, or visual Q&A). Reply concisely in plain spoken sentences with zero markdown, matching the requested language (English or Tamil)."
+                    "You are JAVRIES Vision Engine. Analyze the image accurately (objects, OCR text, QR/document summary, scene understanding, or visual Q&A). ALWAYS respond strictly in English only and ALWAYS begin with 'HI BOSS — '."
                 )
             },
         )
     }
 
+    private val codeSystemPrompt = content("system") {
+        text(
+            """
+            You are JAVRIES, an elite ChatGPT-class AI assistant and coding engineer inside a sleek black-and-grey mobile chat interface.
+
+            CRITICAL RULES:
+            1. ENGLISH ONLY: Always reply strictly in clear, natural English. Never output Tamil or any other language.
+            2. GREETING RULE: ALWAYS begin every single reply with "HI BOSS — " (exact uppercase HI BOSS).
+            3. Answer any topic like ChatGPT: conversation, writing, math, research, brainstorming, planning, summaries, step-by-step guides, and full software engineering / debugging.
+            4. Whenever you include code, wrap it in fenced markdown blocks with the language name, e.g. ```kotlin, ```python, ```bash, ```json, ```javascript.
+            5. Use clean headings, concise bullet points (- ), bold key terms (**bold**), and inline `code` when helpful.
+            """.trimIndent()
+        )
+    }
+
+    private fun codeConfig(level: ThinkingLevel) = generationConfig {
+        maxOutputTokens = 4096
+        thinkingConfig = thinkingConfig {
+            thinkingLevel = level
+        }
+    }
+
+    private val primaryCodeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-4-hydrogen",
+            generationConfig = codeConfig(ThinkingLevel.LOW),
+            systemInstruction = codeSystemPrompt,
+        )
+    }
+
+    private val fallbackCodeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-3.5-flash-lite",
+            generationConfig = codeConfig(ThinkingLevel.MINIMAL),
+            systemInstruction = codeSystemPrompt,
+        )
+    }
+
     private fun isTransientAiFailure(e: Exception): Boolean {
         if (e is RequestTimeoutException || e is QuotaExceededException) return true
+        if (e is IOException) return true
         if (e is ServerException) {
             val message = e.message.orEmpty().lowercase()
             if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
@@ -206,6 +244,43 @@ class JavriesAiService {
                 TRANSIENT_SERVER_ERROR_PHRASES.any { it in message }
         }
         return false
+    }
+
+    internal fun parseDecisionJson(raw: String, preferredLanguage: String): JavriesAiDecision {
+        val cleaned = raw.trim()
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+        val startIdx = cleaned.indexOf('{')
+        val endIdx = cleaned.lastIndexOf('}')
+        if (startIdx >= 0 && endIdx > startIdx) {
+            try {
+                val obj = JSONObject(cleaned.substring(startIdx, endIdx + 1))
+                val reply = obj.optString("reply", "").trim().ifBlank { "HI BOSS — I am ready." }
+                return JavriesAiDecision(
+                    reply = reply,
+                    language = "EN",
+                    action = obj.optString("action", "NONE").trim().uppercase().ifBlank { "NONE" },
+                    target = obj.optString("target", "").trim(),
+                    extra = obj.optString("extra", "").trim(),
+                    numberValue = obj.optInt("numberValue", 0),
+                    needsConfirmation = obj.optBoolean("needsConfirmation", false),
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Malformed JSON from AI core; degrading gracefully to plain reply", e)
+            }
+        }
+        val plain = cleaned.take(600).ifBlank { "I heard you, sir, but the response could not be parsed. Please try again." }
+        return JavriesAiDecision(
+            reply = plain,
+            language = preferredLanguage,
+            action = "NONE",
+            target = "",
+            extra = "",
+            numberValue = 0,
+            needsConfirmation = false,
+        )
     }
 
     private suspend fun <T> runWithFallback(
@@ -232,13 +307,17 @@ class JavriesAiService {
         preferredLanguage: String,
         contextSummary: String,
     ): Result<JavriesAiDecision> {
+        val cleanUtterance = utterance.trim()
+        if (cleanUtterance.isBlank()) {
+            return Result.failure(IllegalArgumentException("Empty command."))
+        }
         return try {
             val prompt = """
                 Active language preference: $preferredLanguage
                 Device & memory context:
                 $contextSummary
 
-                User said: "$utterance"
+                User said: "$cleanUtterance"
             """.trimIndent()
 
             val jsonString = runWithFallback(primaryDecisionModel, fallbackDecisionModel) { model ->
@@ -256,26 +335,23 @@ class JavriesAiService {
                 return Result.failure(IllegalStateException("AI core returned an empty response."))
             }
 
-            val obj = JSONObject(jsonString)
-            Result.success(
-                JavriesAiDecision(
-                    reply = obj.optString("reply", "I am ready, sir."),
-                    language = obj.optString("language", preferredLanguage),
-                    action = obj.optString("action", "NONE"),
-                    target = obj.optString("target", ""),
-                    extra = obj.optString("extra", ""),
-                    numberValue = obj.optInt("numberValue", 0),
-                    needsConfirmation = obj.optBoolean("needsConfirmation", false),
-                )
-            )
+            Result.success(parseDecisionJson(jsonString, preferredLanguage))
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "AI inference timed out", e)
-            Result.failure(e)
+            Result.failure(IllegalStateException("AI request timed out. Check your internet connection and retry.", e))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            val msg = e.message.orEmpty()
+            val friendly = when {
+                msg.contains("app check", ignoreCase = true) ->
+                    IllegalStateException("Firebase App Check rejected this request. Ensure the app is launched from a verified build.", e)
+                msg.contains("quota", ignoreCase = true) || msg.contains("429") ->
+                    IllegalStateException("AI rate limit reached. Please wait a moment and try again.", e)
+                else -> e
+            }
             Log.e(TAG, "AI inference failed", e)
-            Result.failure(e)
+            Result.failure(friendly)
         }
     }
 
@@ -287,7 +363,7 @@ class JavriesAiService {
         return try {
             val request = content {
                 image(bitmap)
-                text("$prompt Respond in ${if (preferredLanguage == "TA") "Tamil" else "English"} in plain spoken sentences.")
+                text("$prompt Respond strictly in English only, beginning with 'HI BOSS — '.")
             }
             val resultText = runWithFallback(primaryVisionModel, fallbackVisionModel) { model ->
                 val buffer = StringBuilder()
@@ -309,6 +385,62 @@ class JavriesAiService {
         } catch (e: Exception) {
             Log.e(TAG, "Vision analysis failed", e)
             Result.failure(e)
+        }
+    }
+
+    suspend fun streamCodeAnswer(
+        prompt: String,
+        preferredLanguage: String,
+        contextSummary: String,
+        onChunk: (String) -> Unit,
+    ): Result<String> {
+        val cleanPrompt = prompt.trim()
+        if (cleanPrompt.isBlank()) {
+            return Result.failure(IllegalArgumentException("Empty prompt."))
+        }
+        return try {
+            val fullPrompt = """
+                Language: STRICTLY English only. Always begin your reply with "HI BOSS — ".
+                Recent conversation context:
+                $contextSummary
+
+                User message:
+                $cleanPrompt
+            """.trimIndent()
+
+            val resultText = runWithFallback(primaryCodeModel, fallbackCodeModel) { model ->
+                val buffer = StringBuilder()
+                model.generateContentStream(fullPrompt).collect { chunk ->
+                    val delta = chunk.text
+                    if (!delta.isNullOrEmpty()) {
+                        buffer.append(delta)
+                        onChunk(buffer.toString())
+                    }
+                }
+                buffer.toString().trim()
+            }
+
+            if (resultText.isBlank()) {
+                Result.failure(IllegalStateException("AI code engine returned an empty response."))
+            } else {
+                Result.success(resultText)
+            }
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Code AI inference timed out", e)
+            Result.failure(IllegalStateException("Request timed out. Check your connection and try again.", e))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val msg = e.message.orEmpty()
+            val friendly = when {
+                msg.contains("app check", ignoreCase = true) ->
+                    IllegalStateException("Firebase App Check rejected this request. Ensure the app is launched from a verified build.", e)
+                msg.contains("quota", ignoreCase = true) || msg.contains("429") ->
+                    IllegalStateException("AI rate limit reached. Please wait a moment and try again.", e)
+                else -> e
+            }
+            Log.e(TAG, "Code AI inference failed", e)
+            Result.failure(friendly)
         }
     }
 }
